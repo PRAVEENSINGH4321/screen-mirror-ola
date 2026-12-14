@@ -32,7 +32,13 @@
     <string name="viewer_err_invalid_pin">Enter the 4-digit PIN shown on Host</string>
     <string name="viewer_err_auth">Incorrect PIN rejected by Host</string>
     <string name="viewer_err_disconnected">Connection closed: %1$s</string>
+    <string name="viewer_horizontal_mode">Horizontal View (Landscape — for Scooter Dashboard)</string>
 
+    <string name="toolbar_zoom_out">−</string>
+    <string name="toolbar_zoom_reset">1.0x</string>
+    <string name="toolbar_zoom_in">+</string>
+    <string name="toolbar_pan">Pan</string>
+    <string name="toolbar_horizontal">Horiz</string>
     <string name="toolbar_back">Back</string>
     <string name="toolbar_home">Home</string>
     <string name="toolbar_recents">Recents</string>

@@ -3,6 +3,7 @@ package com.local.lanmirror.input
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
+import android.content.Intent
 import android.graphics.Path
 import android.os.Build
 import android.os.Handler
@@ -13,16 +14,24 @@ import android.util.Log
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.local.lanmirror.network.Protocol
+import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
- * Optional AccessibilityService for injecting reverse touch gestures (0x04) and
- * global navigation actions (0x05) on the Host phone.
- * If disabled, ScreenShareService ignores input packets gracefully.
+ * Optional AccessibilityService for injecting low-latency reverse touch gestures (0x04)
+ * and global navigation actions (0x05) on the Host phone.
+ *
+ * Uses tap-vs-drag classification on DOWN so quick taps dispatch a single 30ms tap
+ * instead of holding a continuous stroke (preventing accidental long-presses / App Info).
  */
 class RemoteControlAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "RemoteControlA11y"
+        private const val TAP_DURATION_MS = 30L
+        private const val LONG_PRESS_THRESHOLD_MS = 420L
+        private const val STROKE_STEP_MS = 16L
+        private const val TOUCH_SLOP_PX = 18f
 
         @Volatile
         var instance: RemoteControlAccessibilityService? = null
@@ -31,7 +40,18 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         fun isEnabled(): Boolean = instance != null
     }
 
+    private enum class TouchPhase {
+        IDLE,
+        PENDING_DOWN,
+        CONTINUOUS_DRAG
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var phase = TouchPhase.IDLE
+    private var downX = 0f
+    private var downY = 0f
+    private var downTimeMs = 0L
 
     // API 26+ continuous stroke state
     private var activeStroke: GestureDescription.StrokeDescription? = null
@@ -45,7 +65,12 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
     // API 24-25 fallback stroke path state
     private var legacyPath: Path? = null
-    private var legacyDownTimeMs = 0L
+
+    private val longPressRunnable = Runnable {
+        if (phase == TouchPhase.PENDING_DOWN) {
+            beginContinuousDrag(downX, downY, downX, downY)
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -53,7 +78,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         Log.i(TAG, "Accessibility service connected")
     }
 
-    override fun onUnbind(intent: android.content.Intent?): Boolean {
+    override fun onUnbind(intent: Intent?): Boolean {
         if (instance === this) {
             instance = null
         }
@@ -70,9 +95,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // No event monitoring required; service is solely used for gesture & global action injection.
-    }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
 
     override fun onInterrupt() {
         resetGestureState()
@@ -86,10 +109,10 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             val px = (normX.coerceIn(0f, 1f) * screenW).coerceIn(0f, (screenW - 1).toFloat())
             val py = (normY.coerceIn(0f, 1f) * screenH).coerceIn(0f, (screenH - 1).toFloat())
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                handleTouchApi26(action, px, py)
-            } else {
-                handleTouchLegacy(action, px, py)
+            when (action) {
+                Protocol.TOUCH_DOWN -> handleDown(px, py)
+                Protocol.TOUCH_MOVE -> handleMove(px, py)
+                Protocol.TOUCH_UP -> handleUp(px, py)
             }
         }
     }
@@ -106,39 +129,115 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun handleTouchApi26(action: Byte, px: Float, py: Float) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        when (action) {
-            Protocol.TOUCH_DOWN -> {
-                resetGestureState()
-                lastX = px
-                lastY = py
-                pendingX = px
-                pendingY = py
+    private fun handleDown(px: Float, py: Float) {
+        resetGestureState()
+        downX = px
+        downY = py
+        lastX = px
+        lastY = py
+        pendingX = px
+        pendingY = py
+        downTimeMs = SystemClock.uptimeMillis()
+        phase = TouchPhase.PENDING_DOWN
+        mainHandler.postDelayed(longPressRunnable, LONG_PRESS_THRESHOLD_MS)
+    }
 
-                val path = Path().apply { moveTo(px, py) }
-                val stroke = GestureDescription.StrokeDescription(path, 0L, 16L, true)
-                activeStroke = stroke
-                dispatchSegment(stroke)
-            }
-
-            Protocol.TOUCH_MOVE -> {
-                if (activeStroke == null) return
-                pendingX = px
-                pendingY = py
-                hasPendingMove = true
-                if (!gestureInFlight) {
-                    continueActiveStroke(willContinue = true)
+    private fun handleMove(px: Float, py: Float) {
+        when (phase) {
+            TouchPhase.IDLE -> Unit
+            TouchPhase.PENDING_DOWN -> {
+                val dist = hypot(px - downX, py - downY)
+                if (dist >= TOUCH_SLOP_PX) {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    beginContinuousDrag(downX, downY, px, py)
                 }
             }
 
-            Protocol.TOUCH_UP -> {
-                if (activeStroke == null) return
-                pendingX = px
-                pendingY = py
-                pendingUp = true
-                if (!gestureInFlight) {
-                    continueActiveStroke(willContinue = false)
+            TouchPhase.CONTINUOUS_DRAG -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    if (activeStroke == null) return
+                    pendingX = px
+                    pendingY = py
+                    hasPendingMove = true
+                    if (!gestureInFlight) {
+                        continueActiveStroke(willContinue = true)
+                    }
+                } else {
+                    legacyPath?.lineTo(px, py)
+                }
+            }
+        }
+    }
+
+    private fun handleUp(px: Float, py: Float) {
+        mainHandler.removeCallbacks(longPressRunnable)
+        when (phase) {
+            TouchPhase.IDLE -> Unit
+            TouchPhase.PENDING_DOWN -> {
+                val tapX = downX
+                val tapY = downY
+                resetGestureState()
+                dispatchQuickTap(tapX, tapY)
+            }
+
+            TouchPhase.CONTINUOUS_DRAG -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    if (activeStroke == null) {
+                        resetGestureState()
+                        return
+                    }
+                    pendingX = px
+                    pendingY = py
+                    pendingUp = true
+                    if (!gestureInFlight) {
+                        continueActiveStroke(willContinue = false)
+                    }
+                } else {
+                    val path = legacyPath
+                    resetGestureState()
+                    if (path != null) {
+                        path.lineTo(px, py)
+                        val duration = (SystemClock.uptimeMillis() - downTimeMs).coerceIn(40L, 600L)
+                        val stroke = GestureDescription.StrokeDescription(path, 0L, duration)
+                        dispatchGesture(
+                            GestureDescription.Builder().addStroke(stroke).build(),
+                            null,
+                            mainHandler
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun dispatchQuickTap(px: Float, py: Float) {
+        val path = Path().apply { moveTo(px, py) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, TAP_DURATION_MS)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        dispatchGesture(gesture, null, mainHandler)
+    }
+
+    private fun beginContinuousDrag(startX: Float, startY: Float, currentX: Float, currentY: Float) {
+        phase = TouchPhase.CONTINUOUS_DRAG
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val path = Path().apply {
+                moveTo(startX, startY)
+                if (abs(currentX - startX) > 0.1f || abs(currentY - startY) > 0.1f) {
+                    lineTo(currentX, currentY)
+                }
+            }
+            lastX = currentX
+            lastY = currentY
+            pendingX = currentX
+            pendingY = currentY
+            val stroke = GestureDescription.StrokeDescription(path, 0L, STROKE_STEP_MS, true)
+            activeStroke = stroke
+            dispatchSegment(stroke)
+        } else {
+            legacyPath = Path().apply {
+                moveTo(startX, startY)
+                if (abs(currentX - startX) > 0.1f || abs(currentY - startY) > 0.1f) {
+                    lineTo(currentX, currentY)
                 }
             }
         }
@@ -150,14 +249,16 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
         val path = Path().apply {
             moveTo(lastX, lastY)
-            lineTo(pendingX, pendingY)
+            if (abs(pendingX - lastX) > 0.1f || abs(pendingY - lastY) > 0.1f) {
+                lineTo(pendingX, pendingY)
+            }
         }
         lastX = pendingX
         lastY = pendingY
         hasPendingMove = false
 
         val nextStroke = try {
-            current.continueStroke(path, 0L, 16L, willContinue)
+            current.continueStroke(path, 0L, STROKE_STEP_MS, willContinue)
         } catch (e: Exception) {
             Log.w(TAG, "continueStroke failed", e)
             resetGestureState()
@@ -166,11 +267,13 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
         if (willContinue) {
             activeStroke = nextStroke
+            dispatchSegment(nextStroke)
         } else {
             activeStroke = null
             pendingUp = false
+            phase = TouchPhase.IDLE
+            dispatchSegment(nextStroke)
         }
-        dispatchSegment(nextStroke)
     }
 
     private fun dispatchSegment(stroke: GestureDescription.StrokeDescription) {
@@ -196,30 +299,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun handleTouchLegacy(action: Byte, px: Float, py: Float) {
-        when (action) {
-            Protocol.TOUCH_DOWN -> {
-                legacyDownTimeMs = SystemClock.uptimeMillis()
-                legacyPath = Path().apply { moveTo(px, py) }
-            }
-
-            Protocol.TOUCH_MOVE -> {
-                legacyPath?.lineTo(px, py)
-            }
-
-            Protocol.TOUCH_UP -> {
-                val path = legacyPath ?: return
-                legacyPath = null
-                path.lineTo(px, py)
-                val duration = (SystemClock.uptimeMillis() - legacyDownTimeMs).coerceIn(40L, 600L)
-                val stroke = GestureDescription.StrokeDescription(path, 0L, duration)
-                val gesture = GestureDescription.Builder().addStroke(stroke).build()
-                dispatchGesture(gesture, null, mainHandler)
-            }
-        }
-    }
-
     private fun resetGestureState() {
+        mainHandler.removeCallbacks(longPressRunnable)
+        phase = TouchPhase.IDLE
         activeStroke = null
         gestureInFlight = false
         hasPendingMove = false

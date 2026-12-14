@@ -2,11 +2,14 @@ package com.local.lanmirror.viewer
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.ActivityInfo
+import android.graphics.SurfaceTexture
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.Surface
-import android.view.SurfaceHolder
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
@@ -28,12 +31,21 @@ import java.io.BufferedOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.max
 
 class ViewerActivity : AppCompatActivity() {
+
+    companion object {
+        private const val PREFS_NAME = "lanmirror_prefs"
+        private const val KEY_HORIZONTAL_VIEW = "horizontal_view"
+        private const val MIN_ZOOM = 1.0f
+        private const val MAX_ZOOM = 4.0f
+    }
 
     private lateinit var binding: ActivityViewerBinding
     private lateinit var lanDiscovery: LanDiscovery
@@ -58,6 +70,22 @@ class ViewerActivity : AppCompatActivity() {
     private var networkThread: Thread? = null
     private var sendExecutor: ExecutorService? = null
 
+    // Zoom & pan state
+    private var zoomScale = MIN_ZOOM
+    private var panX = 0f
+    private var panY = 0f
+    private var panModeEnabled = false
+    private var horizontalViewEnabled = false
+
+    // Touch tracking state
+    private lateinit var scaleDetector: ScaleGestureDetector
+    private var activeRemoteTouch = false
+    private var suppressSingleTouchUntilUp = false
+    private var prevMultiMidX = 0f
+    private var prevMultiMidY = 0f
+    private var prevPointerCount = 0
+    private var panDragLastX = 0f
+    private var panDragLastY = 0f
     private var lastMoveSendMs = 0L
     private var lastMoveX = -1f
     private var lastMoveY = -1f
@@ -68,6 +96,10 @@ class ViewerActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         lanDiscovery = LanDiscovery(this)
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        horizontalViewEnabled = prefs.getBoolean(KEY_HORIZONTAL_VIEW, false)
+        applyHorizontalOrientation()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -105,6 +137,11 @@ class ViewerActivity : AppCompatActivity() {
     private fun setupPreConnectUi() {
         binding.btnBack.setOnClickListener { finish() }
 
+        binding.cbHorizontalView.isChecked = horizontalViewEnabled
+        binding.cbHorizontalView.setOnCheckedChangeListener { _, isChecked ->
+            setHorizontalViewEnabled(isChecked)
+        }
+
         binding.btnRefreshNetwork.setOnClickListener {
             refreshHotspotGateway()
             startHostDiscovery()
@@ -128,42 +165,135 @@ class ViewerActivity : AppCompatActivity() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupStreamSurfaceAndToolbar() {
-        binding.surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
+        binding.textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+                val surface = Surface(surfaceTexture)
                 val cfg: Protocol.VideoConfig?
                 synchronized(decoderConfigLock) {
-                    currentSurface = holder.surface
+                    currentSurface?.release()
+                    currentSurface = surface
                     cfg = pendingConfig
                 }
                 if (cfg != null) {
-                    decoder.configure(cfg.width, cfg.height, cfg.csd, holder.surface)
+                    decoder.configure(cfg.width, cfg.height, cfg.csd, surface)
                 }
             }
 
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                synchronized(decoderConfigLock) {
-                    currentSurface = holder.surface
-                }
-            }
+            override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) = Unit
 
-            override fun surfaceDestroyed(holder: SurfaceHolder) {
+            override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
+                decoder.stop()
                 synchronized(decoderConfigLock) {
+                    currentSurface?.release()
                     currentSurface = null
                 }
-                decoder.stop()
-            }
-        })
-
-        binding.surfaceView.setOnTouchListener { view, event ->
-            if (!isConnected.get() || view.width <= 0 || view.height <= 0) {
-                return@setOnTouchListener false
+                return true
             }
 
-            val normX = (event.x / view.width.toFloat()).coerceIn(0f, 1f)
-            val normY = (event.y / view.height.toFloat()).coerceIn(0f, 1f)
+            override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
+        }
 
-            when (event.actionMasked) {
+        binding.streamContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            applyZoomAndPan()
+        }
+
+        scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val prevScale = zoomScale
+                    val nextScale = (zoomScale * detector.scaleFactor).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                    if (nextScale != prevScale) {
+                        val cw = binding.streamContainer.width.toFloat()
+                        val ch = binding.streamContainer.height.toFloat()
+                        if (cw > 0f && ch > 0f) {
+                            val focusRelX = detector.focusX - cw / 2f
+                            val focusRelY = detector.focusY - ch / 2f
+                            val factor = nextScale / prevScale
+                            panX = focusRelX - (focusRelX - panX) * factor
+                            panY = focusRelY - (focusRelY - panY) * factor
+                        }
+                        zoomScale = nextScale
+                        applyZoomAndPan()
+                    }
+                    return true
+                }
+            }
+        )
+
+        binding.touchOverlay.setOnTouchListener { _, event ->
+            if (!isConnected.get()) return@setOnTouchListener false
+
+            scaleDetector.onTouchEvent(event)
+
+            val pointerCount = event.pointerCount
+            val action = event.actionMasked
+
+            // Multi-touch (pinch-to-zoom + 2-finger pan)
+            if (pointerCount >= 2) {
+                if (activeRemoteTouch) {
+                    val (nx, ny) = mapScreenToNormalized(event.x, event.y)
+                    sendTouchEvent(Protocol.TOUCH_UP, nx, ny)
+                    activeRemoteTouch = false
+                }
+                suppressSingleTouchUntilUp = true
+
+                val (midX, midY) = computeMidpoint(event)
+                if (prevPointerCount < 2 || action == MotionEvent.ACTION_POINTER_DOWN) {
+                    prevMultiMidX = midX
+                    prevMultiMidY = midY
+                } else if (action == MotionEvent.ACTION_MOVE && !scaleDetector.isInProgress) {
+                    panX += midX - prevMultiMidX
+                    panY += midY - prevMultiMidY
+                    prevMultiMidX = midX
+                    prevMultiMidY = midY
+                    applyZoomAndPan()
+                } else {
+                    prevMultiMidX = midX
+                    prevMultiMidY = midY
+                }
+                prevPointerCount = pointerCount
+                return@setOnTouchListener true
+            }
+
+            if (action == MotionEvent.ACTION_POINTER_UP) {
+                prevPointerCount = pointerCount - 1
+                suppressSingleTouchUntilUp = true
+                return@setOnTouchListener true
+            }
+            prevPointerCount = pointerCount
+
+            if (suppressSingleTouchUntilUp) {
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    suppressSingleTouchUntilUp = false
+                }
+                return@setOnTouchListener true
+            }
+
+            // Optional 1-finger Pan mode when zoomed in
+            if (panModeEnabled) {
+                when (action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        panDragLastX = event.x
+                        panDragLastY = event.y
+                    }
+
+                    MotionEvent.ACTION_MOVE -> {
+                        panX += event.x - panDragLastX
+                        panY += event.y - panDragLastY
+                        panDragLastX = event.x
+                        panDragLastY = event.y
+                        applyZoomAndPan()
+                    }
+                }
+                return@setOnTouchListener true
+            }
+
+            // Single-finger remote touch (inverse-mapped through zoom & pan)
+            val (normX, normY) = mapScreenToNormalized(event.x, event.y)
+            when (action) {
                 MotionEvent.ACTION_DOWN -> {
+                    activeRemoteTouch = true
                     lastMoveX = normX
                     lastMoveY = normY
                     lastMoveSendMs = SystemClock.uptimeMillis()
@@ -171,9 +301,10 @@ class ViewerActivity : AppCompatActivity() {
                 }
 
                 MotionEvent.ACTION_MOVE -> {
+                    if (!activeRemoteTouch) return@setOnTouchListener true
                     val now = SystemClock.uptimeMillis()
                     val dist = abs(normX - lastMoveX) + abs(normY - lastMoveY)
-                    if (now - lastMoveSendMs >= 16L || dist >= 0.015f) {
+                    if (now - lastMoveSendMs >= 16L || dist >= 0.01f) {
                         lastMoveX = normX
                         lastMoveY = normY
                         lastMoveSendMs = now
@@ -182,21 +313,142 @@ class ViewerActivity : AppCompatActivity() {
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    sendTouchEvent(Protocol.TOUCH_UP, normX, normY)
+                    if (activeRemoteTouch) {
+                        activeRemoteTouch = false
+                        sendTouchEvent(Protocol.TOUCH_UP, normX, normY)
+                    }
                 }
             }
             true
         }
 
         binding.btnToolbarToggle.setOnClickListener {
-            val actions = binding.toolbarActions
-            actions.visibility = if (actions.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            val scroll = binding.toolbarActionsScroll
+            scroll.visibility = if (scroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+
+        binding.btnZoomIn.setOnClickListener {
+            zoomScale = (zoomScale + 0.5f).coerceIn(MIN_ZOOM, MAX_ZOOM)
+            applyZoomAndPan()
+        }
+        binding.btnZoomOut.setOnClickListener {
+            zoomScale = (zoomScale - 0.5f).coerceIn(MIN_ZOOM, MAX_ZOOM)
+            applyZoomAndPan()
+        }
+        binding.btnZoomReset.setOnClickListener {
+            resetZoomAndPan()
+        }
+        binding.btnPanMode.setOnClickListener {
+            panModeEnabled = !panModeEnabled
+            updateToolbarModeButtons()
+        }
+        binding.btnToggleHorizontal.setOnClickListener {
+            setHorizontalViewEnabled(!horizontalViewEnabled)
         }
 
         binding.btnNavBack.setOnClickListener { sendGlobalAction(Protocol.NAV_BACK) }
         binding.btnNavHome.setOnClickListener { sendGlobalAction(Protocol.NAV_HOME) }
         binding.btnNavRecents.setOnClickListener { sendGlobalAction(Protocol.NAV_RECENTS) }
         binding.btnDisconnect.setOnClickListener { disconnect("Disconnected by user") }
+
+        updateToolbarModeButtons()
+    }
+
+    private fun computeMidpoint(event: MotionEvent): Pair<Float, Float> {
+        var sumX = 0f
+        var sumY = 0f
+        val count = event.pointerCount
+        for (i in 0 until count) {
+            sumX += event.getX(i)
+            sumY += event.getY(i)
+        }
+        return (sumX / count) to (sumY / count)
+    }
+
+    private fun applyZoomAndPan() {
+        val tv = binding.textureView
+        val container = binding.streamContainer
+        val cw = container.width.toFloat()
+        val ch = container.height.toFloat()
+        val vw = tv.width.toFloat()
+        val vh = tv.height.toFloat()
+
+        if (zoomScale <= MIN_ZOOM + 0.01f) {
+            zoomScale = MIN_ZOOM
+            panX = 0f
+            panY = 0f
+        } else if (cw > 0f && ch > 0f && vw > 0f && vh > 0f) {
+            val maxPanX = max(0f, (vw * zoomScale - cw) / 2f)
+            val maxPanY = max(0f, (vh * zoomScale - ch) / 2f)
+            panX = panX.coerceIn(-maxPanX, maxPanX)
+            panY = panY.coerceIn(-maxPanY, maxPanY)
+        }
+
+        if (vw > 0f && vh > 0f) {
+            tv.pivotX = vw / 2f
+            tv.pivotY = vh / 2f
+        }
+        tv.scaleX = zoomScale
+        tv.scaleY = zoomScale
+        tv.translationX = panX
+        tv.translationY = panY
+
+        binding.btnZoomReset.text = String.format(Locale.US, "%.1fx", zoomScale)
+    }
+
+    private fun resetZoomAndPan() {
+        zoomScale = MIN_ZOOM
+        panX = 0f
+        panY = 0f
+        panModeEnabled = false
+        applyZoomAndPan()
+        updateToolbarModeButtons()
+    }
+
+    private fun mapScreenToNormalized(screenX: Float, screenY: Float): Pair<Float, Float> {
+        val cw = binding.streamContainer.width.toFloat()
+        val ch = binding.streamContainer.height.toFloat()
+        val vw = binding.textureView.width.toFloat()
+        val vh = binding.textureView.height.toFloat()
+        if (cw <= 0f || ch <= 0f || vw <= 0f || vh <= 0f) {
+            return 0.5f to 0.5f
+        }
+
+        val viewX = (screenX - cw / 2f - panX) / zoomScale + vw / 2f
+        val viewY = (screenY - ch / 2f - panY) / zoomScale + vh / 2f
+        val normX = (viewX / vw).coerceIn(0f, 1f)
+        val normY = (viewY / vh).coerceIn(0f, 1f)
+        return normX to normY
+    }
+
+    private fun setHorizontalViewEnabled(enabled: Boolean) {
+        horizontalViewEnabled = enabled
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_HORIZONTAL_VIEW, enabled)
+            .apply()
+        if (binding.cbHorizontalView.isChecked != enabled) {
+            binding.cbHorizontalView.isChecked = enabled
+        }
+        applyHorizontalOrientation()
+        updateToolbarModeButtons()
+    }
+
+    private fun applyHorizontalOrientation() {
+        requestedOrientation = if (horizontalViewEnabled) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    private fun updateToolbarModeButtons() {
+        binding.btnPanMode.setBackgroundResource(
+            if (panModeEnabled) R.drawable.bg_btn_viewer else R.drawable.bg_input
+        )
+        binding.btnToggleHorizontal.setBackgroundResource(
+            if (horizontalViewEnabled) R.drawable.bg_btn_viewer else R.drawable.bg_input
+        )
     }
 
     private fun refreshHotspotGateway() {
@@ -332,7 +584,8 @@ class ViewerActivity : AppCompatActivity() {
                             surfaceToUse = currentSurface
                         }
                         runOnUiThread {
-                            binding.surfaceView.setAspectRatio(cfg.width, cfg.height)
+                            binding.textureView.setAspectRatio(cfg.width, cfg.height)
+                            binding.textureView.post { applyZoomAndPan() }
                         }
                         if (surfaceToUse != null && surfaceToUse.isValid) {
                             decoder.configure(cfg.width, cfg.height, cfg.csd, surfaceToUse)
@@ -417,6 +670,7 @@ class ViewerActivity : AppCompatActivity() {
 
         runOnUiThread {
             if (!isDestroyed && !isFinishing) {
+                resetZoomAndPan()
                 exitStreamingMode()
                 binding.btnConnect.isEnabled = true
                 if (!reason.isNullOrBlank()) {
@@ -432,9 +686,10 @@ class ViewerActivity : AppCompatActivity() {
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             imm?.hideSoftInputFromWindow(focused.windowToken, 0)
         }
+        resetZoomAndPan()
         binding.setupContainer.visibility = View.GONE
         binding.streamContainer.visibility = View.VISIBLE
-        binding.toolbarActions.visibility = View.GONE
+        binding.toolbarActionsScroll.visibility = View.GONE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val controller = WindowCompat.getInsetsController(window, window.decorView)
