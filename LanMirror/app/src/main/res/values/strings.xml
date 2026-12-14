@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LanMirror</string>
+    <string name="app_subtitle">Offline Wi-Fi Hotspot Screen Mirror</string>
+
+    <string name="btn_share_screen">Share Screen\n(Host / Phone)</string>
+    <string name="btn_view_screen">View Screen\n(Viewer / Dashboard)</string>
+
+    <string name="host_title">Host Mode (Phone)</string>
+    <string name="host_ip_label">Host IP Address</string>
+    <string name="host_pin_label">Session PIN</string>
+    <string name="host_port_label">Port: 8888</string>
+    <string name="host_status_idle">Status: Ready to share</string>
+    <string name="host_status_waiting">Status: Waiting for viewer on port 8888…</string>
+    <string name="host_status_streaming">Status: Streaming to %1$s</string>
+    <string name="host_btn_start">Start Screen Share</string>
+    <string name="host_btn_stop">Stop Sharing</string>
+    <string name="host_touch_enabled">Remote Touch: Enabled</string>
+    <string name="host_touch_disabled">Remote Touch: Disabled (View-Only)</string>
+    <string name="host_btn_enable_touch">Enable Remote Touch (Optional)</string>
+
+    <string name="viewer_title">Viewer Mode (Dashboard)</string>
+    <string name="viewer_hotspot_btn">Connect to Hotspot Host (%1$s)</string>
+    <string name="viewer_hotspot_unavailable">Hotspot gateway not detected</string>
+    <string name="viewer_discovered_title">Discovered LAN Hosts</string>
+    <string name="viewer_no_hosts">Scanning local network for LanMirror hosts…</string>
+    <string name="viewer_manual_ip_hint">Host IP (e.g. 192.168.43.1)</string>
+    <string name="viewer_pin_hint">4-digit PIN</string>
+    <string name="viewer_btn_connect">Connect</string>
+    <string name="viewer_connecting">Connecting to %1$s…</string>
+    <string name="viewer_err_invalid_ip">Enter a valid IP address</string>
+    <string name="viewer_err_invalid_pin">Enter the 4-digit PIN shown on Host</string>
+    <string name="viewer_err_auth">Incorrect PIN rejected by Host</string>
+    <string name="viewer_err_disconnected">Connection closed: %1$s</string>
+
+    <string name="toolbar_back">Back</string>
+    <string name="toolbar_home">Home</string>
+    <string name="toolbar_recents">Recents</string>
+    <string name="toolbar_disconnect">Exit</string>
+
+    <string name="notification_channel_name">Screen Mirroring</string>
+    <string name="notification_title">LanMirror Active</string>
+    <string name="notification_text">Sharing screen on local network (port 8888)</string>
+    <string name="notification_action_stop">Stop</string>
+
+    <string name="accessibility_service_label">LanMirror Remote Touch</string>
+    <string name="accessibility_service_description">Allows a connected LanMirror Viewer (such as your scooter dashboard) to inject taps, swipes, and Back/Home/Recents navigation over your local Wi-Fi network.</string>
+</resources>

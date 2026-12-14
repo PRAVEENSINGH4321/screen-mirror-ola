@@ -1,0 +1,536 @@
+package com.local.lanmirror.host
+
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.Display
+import android.view.WindowManager
+import androidx.core.app.NotificationCompat
+import com.local.lanmirror.R
+import com.local.lanmirror.input.RemoteControlAccessibilityService
+import com.local.lanmirror.network.LanDiscovery
+import com.local.lanmirror.network.Protocol
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.IOException
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class HostSessionState(
+    val isRunning: Boolean = false,
+    val localIps: List<String> = emptyList(),
+    val pin: String = "",
+    val connectedViewerIp: String? = null,
+    val errorMessage: String? = null
+)
+
+/**
+ * Foreground service managing MediaProjection -> VirtualDisplay -> H264Encoder -> TCP Server (port 8888).
+ */
+class ScreenShareService : Service() {
+
+    companion object {
+        private const val TAG = "ScreenShareService"
+        private const val CHANNEL_ID = "lanmirror_share_channel"
+        private const val NOTIFICATION_ID = 1001
+
+        const val ACTION_START = "com.local.lanmirror.action.START_SHARE"
+        const val ACTION_STOP = "com.local.lanmirror.action.STOP_SHARE"
+        const val EXTRA_RESULT_CODE = "extra_result_code"
+        const val EXTRA_RESULT_DATA = "extra_result_data"
+        const val EXTRA_PIN = "extra_pin"
+
+        private val _state = MutableStateFlow(HostSessionState())
+        val state: StateFlow<HostSessionState> = _state.asStateFlow()
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val isRunning = AtomicBoolean(false)
+    private val encoderLock = Any()
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var encoder: H264Encoder? = null
+    private var lanDiscovery: LanDiscovery? = null
+
+    private var serverSocket: ServerSocket? = null
+    private var serverThread: Thread? = null
+
+    private val clientLock = Any()
+    @Volatile
+    private var activeClientSocket: Socket? = null
+    @Volatile
+    private var activeClientWriter: Protocol.PacketWriter? = null
+
+    private var sessionPin: String = "0000"
+    private var currentDisplayWidth = 0
+    private var currentDisplayHeight = 0
+    private var currentDisplayDpi = DisplayMetrics.DENSITY_HIGH
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            Log.i(TAG, "MediaProjection stopped by system or user")
+            stopSharing()
+        }
+    }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY && isRunning.get()) {
+                handleDisplayMetricsChanged()
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSharing()
+                return START_NOT_STICKY
+            }
+
+            ACTION_START -> {
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                }
+                val pin = intent.getStringExtra(EXTRA_PIN) ?: "0000"
+
+                if (resultCode != Activity.RESULT_OK || resultData == null) {
+                    Log.e(TAG, "Invalid MediaProjection result")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                startSharing(resultCode, resultData, pin)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startSharing(resultCode: Int, resultData: Intent, pin: String) {
+        if (isRunning.get()) {
+            stopSharingInternal()
+        }
+
+        sessionPin = pin
+
+        // Android 14/15 requirement: startForeground with FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        // MUST be called BEFORE mediaProjectionManager.getMediaProjection().
+        createNotificationChannel()
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = try {
+            projectionManager.getMediaProjection(resultCode, resultData)
+        } catch (e: Exception) {
+            Log.e(TAG, "getMediaProjection failed", e)
+            _state.value = HostSessionState(
+                isRunning = false,
+                errorMessage = "Screen capture permission failed: ${e.message}"
+            )
+            stopSelf()
+            return
+        }
+
+        if (projection == null) {
+            _state.value = HostSessionState(
+                isRunning = false,
+                errorMessage = "MediaProjection returned null"
+            )
+            stopSelf()
+            return
+        }
+
+        mediaProjection = projection
+        projection.registerCallback(projectionCallback, mainHandler)
+
+        val (rawW, rawH, dpi) = readDisplayMetrics()
+        currentDisplayWidth = rawW
+        currentDisplayHeight = rawH
+        currentDisplayDpi = dpi
+
+        val (encW, encH) = H264Encoder.calculateScaledSize(rawW, rawH)
+        val newEncoder = createAndStartEncoder(encW, encH)
+        synchronized(encoderLock) {
+            encoder = newEncoder
+        }
+
+        virtualDisplay = projection.createVirtualDisplay(
+            "LanMirrorDisplay",
+            encW,
+            encH,
+            dpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            newEncoder.inputSurface,
+            null,
+            mainHandler
+        )
+
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        dm.registerDisplayListener(displayListener, mainHandler)
+
+        isRunning.set(true)
+
+        val ips = LanDiscovery.getLocalIpAddresses()
+        _state.value = HostSessionState(
+            isRunning = true,
+            localIps = ips,
+            pin = sessionPin,
+            connectedViewerIp = null,
+            errorMessage = null
+        )
+
+        lanDiscovery = LanDiscovery(this).apply {
+            registerHost("LanMirror-${Build.MODEL}", Protocol.DEFAULT_PORT)
+        }
+
+        startTcpServer()
+    }
+
+    private fun createAndStartEncoder(width: Int, height: Int): H264Encoder {
+        return H264Encoder(
+            width = width,
+            height = height,
+            onCodecConfig = { w, h, csd ->
+                val payload = Protocol.encodeVideoConfig(w, h, csd)
+                sendToActiveViewer(Protocol.TYPE_VIDEO_CONFIG, payload)
+            },
+            onEncodedFrame = { frameBytes ->
+                sendToActiveViewer(Protocol.TYPE_VIDEO_FRAME, frameBytes)
+            }
+        ).apply { start() }
+    }
+
+    private fun handleDisplayMetricsChanged() {
+        val (newRawW, newRawH, newDpi) = readDisplayMetrics()
+        if (newRawW == currentDisplayWidth && newRawH == currentDisplayHeight) return
+
+        currentDisplayWidth = newRawW
+        currentDisplayHeight = newRawH
+        currentDisplayDpi = newDpi
+
+        val (encW, encH) = H264Encoder.calculateScaledSize(newRawW, newRawH)
+        synchronized(encoderLock) {
+            val currentEnc = encoder
+            if (currentEnc != null && currentEnc.width == encW && currentEnc.height == encH) {
+                return
+            }
+            Log.i(TAG, "Display rotated/resized -> reconfiguring encoder to ${encW}x${encH}")
+            currentEnc?.stop()
+            val nextEncoder = createAndStartEncoder(encW, encH)
+            encoder = nextEncoder
+            virtualDisplay?.resize(encW, encH, newDpi)
+            virtualDisplay?.surface = nextEncoder.inputSurface
+        }
+    }
+
+    private fun startTcpServer() {
+        serverThread = Thread({
+            try {
+                val ss = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(java.net.InetSocketAddress(Protocol.DEFAULT_PORT))
+                }
+                serverSocket = ss
+                Log.i(TAG, "TCP Server listening on port ${Protocol.DEFAULT_PORT}")
+
+                while (isRunning.get()) {
+                    val socket = try {
+                        ss.accept()
+                    } catch (e: IOException) {
+                        if (isRunning.get()) {
+                            Log.w(TAG, "ServerSocket accept error", e)
+                        }
+                        break
+                    }
+                    Thread({ handleClientConnection(socket) }, "LanMirror-HostClient").start()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to start TCP server", e)
+                if (isRunning.get()) {
+                    _state.value = _state.value.copy(
+                        errorMessage = "TCP server error on port ${Protocol.DEFAULT_PORT}: ${e.message}"
+                    )
+                }
+            }
+        }, "LanMirror-HostServer").apply { start() }
+    }
+
+    private fun handleClientConnection(socket: Socket) {
+        val remoteIp = socket.inetAddress?.hostAddress ?: "unknown"
+        Log.i(TAG, "Incoming connection from $remoteIp")
+        try {
+            socket.tcpNoDelay = true
+            socket.soTimeout = 10_000 // 10s timeout for PIN handshake
+
+            val reader = Protocol.PacketReader(BufferedInputStream(socket.getInputStream()))
+            val writer = Protocol.PacketWriter(BufferedOutputStream(socket.getOutputStream()))
+
+            val authPacket = reader.readPacket()
+            if (authPacket.type != Protocol.TYPE_AUTH) {
+                Log.w(TAG, "Expected AUTH packet from $remoteIp, got ${authPacket.type}")
+                socket.close()
+                return
+            }
+
+            val receivedPin = Protocol.decodeAuth(authPacket.payload)
+            if (receivedPin != sessionPin) {
+                Log.w(TAG, "Invalid PIN attempt from $remoteIp")
+                writer.writePacket(Protocol.TYPE_AUTH, Protocol.encodeAuth(Protocol.AUTH_DENIED))
+                socket.close()
+                return
+            }
+
+            // Auth succeeded
+            socket.soTimeout = 0
+            writer.writePacket(Protocol.TYPE_AUTH, Protocol.encodeAuth(Protocol.AUTH_OK))
+
+            // Immediately push cached SPS/PPS Video Config before exposing writer to frame thread
+            synchronized(encoderLock) {
+                val enc = encoder
+                val csd = enc?.latestCsd
+                if (enc != null && csd != null) {
+                    writer.writePacket(
+                        Protocol.TYPE_VIDEO_CONFIG,
+                        Protocol.encodeVideoConfig(enc.width, enc.height, csd)
+                    )
+                    enc.requestSyncFrame()
+                }
+            }
+
+            replaceActiveClient(socket, writer, remoteIp)
+
+            // Listen for reverse touch / navigation control packets from Viewer
+            while (isRunning.get() && !socket.isClosed) {
+                val packet = reader.readPacket()
+                when (packet.type) {
+                    Protocol.TYPE_TOUCH_EVENT -> {
+                        val touch = Protocol.decodeTouchEvent(packet.payload)
+                        RemoteControlAccessibilityService.instance
+                            ?.injectTouch(touch.action, touch.normX, touch.normY)
+                    }
+
+                    Protocol.TYPE_GLOBAL_ACTION -> {
+                        val navAction = Protocol.decodeGlobalAction(packet.payload)
+                        RemoteControlAccessibilityService.instance
+                            ?.performNavAction(navAction)
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            Log.i(TAG, "Client $remoteIp disconnected: ${e.message}")
+        } catch (e: Exception) {
+            Log.w(TAG, "Client $remoteIp handler error", e)
+        } finally {
+            clearActiveClientIfMatches(socket)
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun replaceActiveClient(socket: Socket, writer: Protocol.PacketWriter, remoteIp: String) {
+        synchronized(clientLock) {
+            val previous = activeClientSocket
+            activeClientSocket = socket
+            activeClientWriter = writer
+            if (previous != null && previous !== socket) {
+                try {
+                    previous.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        _state.value = _state.value.copy(connectedViewerIp = remoteIp)
+    }
+
+    private fun clearActiveClientIfMatches(socket: Socket) {
+        var cleared = false
+        synchronized(clientLock) {
+            if (activeClientSocket === socket) {
+                activeClientSocket = null
+                activeClientWriter = null
+                cleared = true
+            }
+        }
+        if (cleared && isRunning.get()) {
+            _state.value = _state.value.copy(connectedViewerIp = null)
+        }
+    }
+
+    private fun sendToActiveViewer(type: Byte, payload: ByteArray) {
+        val writer = activeClientWriter ?: return
+        val socket = activeClientSocket ?: return
+        try {
+            writer.writePacket(type, payload)
+        } catch (e: IOException) {
+            Log.w(TAG, "Failed writing packet type=$type to viewer, closing socket", e)
+            clearActiveClientIfMatches(socket)
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun readDisplayMetrics(): Triple<Int, Int, Int> {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val densityDpi = resources.displayMetrics.densityDpi
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.currentWindowMetrics.bounds
+            Triple(bounds.width(), bounds.height(), densityDpi)
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            Triple(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
+        }
+    }
+
+    private fun stopSharing() {
+        stopSharingInternal()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        stopSelf()
+    }
+
+    private fun stopSharingInternal() {
+        if (!isRunning.get() && mediaProjection == null && serverSocket == null) {
+            return
+        }
+        isRunning.set(false)
+
+        try {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            dm.unregisterDisplayListener(displayListener)
+        } catch (_: Exception) {
+        }
+
+        lanDiscovery?.unregisterHost()
+        lanDiscovery = null
+
+        synchronized(clientLock) {
+            try {
+                activeClientSocket?.close()
+            } catch (_: Exception) {
+            }
+            activeClientSocket = null
+            activeClientWriter = null
+        }
+
+        try {
+            serverSocket?.close()
+        } catch (_: Exception) {
+        }
+        serverSocket = null
+        serverThread = null
+
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) {
+        }
+        virtualDisplay = null
+
+        synchronized(encoderLock) {
+            encoder?.stop()
+            encoder = null
+        }
+
+        try {
+            mediaProjection?.unregisterCallback(projectionCallback)
+            mediaProjection?.stop()
+        } catch (_: Exception) {
+        }
+        mediaProjection = null
+
+        _state.value = HostSessionState(isRunning = false)
+    }
+
+    override fun onDestroy() {
+        stopSharingInternal()
+        super.onDestroy()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(NotificationManager::class.java)
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                getString(R.string.notification_channel_name),
+                NotificationManager.IMPORTANCE_LOW
+            )
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, HostActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, ScreenShareService::class.java).apply {
+                action = ACTION_STOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setContentTitle(getString(R.string.notification_title))
+            .setContentText(getString(R.string.notification_text))
+            .setContentIntent(openIntent)
+            .addAction(0, getString(R.string.notification_action_stop), stopIntent)
+            .setOngoing(true)
+            .build()
+    }
+}
