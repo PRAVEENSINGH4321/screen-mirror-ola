@@ -46,14 +46,19 @@ jobs:
           path: "**/app/build/outputs/apk/debug/app-debug.apk"
           if-no-files-found: error
 
-      - name: Publish APK to Releases (latest)
+      - name: Publish APK to Releases
         if: github.event_name != 'pull_request'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          GRADLE_FILE=$(find . -maxdepth 3 -name "build.gradle.kts" -path "*/app/*" | head -n 1)
+          VERSION=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' "$GRADLE_FILE" | head -n 1)
+          [ -z "$VERSION" ] && VERSION="2.0.0"
+          TAG="v${VERSION}"
           APK_PATH=$(find . -path "*/app/build/outputs/apk/debug/app-debug.apk" | head -n 1)
-          gh release upload latest "$APK_PATH" --clobber || \
-          gh release create latest "$APK_PATH" \
-            --title "LanMirror Latest Build" \
-            --notes "Automated debug APK build from commit ${{ github.sha }}"
+          cp "$APK_PATH" "LanMirror-${TAG}-debug.apk"
+          gh release upload "$TAG" "$APK_PATH" "LanMirror-${TAG}-debug.apk" --clobber || \
+          gh release create "$TAG" "$APK_PATH" "LanMirror-${TAG}-debug.apk" \
+            --title "LanMirror ${TAG}" \
+            --notes "LanMirror ${TAG} (fast single-tap touch, pinch zoom & pan, horizontal view)"
