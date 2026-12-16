@@ -262,7 +262,7 @@
                         android:id="@+id/btnZoomIn"
                         android:layout_width="34dp"
                         android:layout_height="36dp"
-                        android:layout_marginEnd="5dp"
+                        android:layout_marginEnd="4dp"
                         android:background="@drawable/bg_input"
                         android:minWidth="0dp"
                         android:padding="0dp"
@@ -270,6 +270,34 @@
                         android:textColor="@color/text_primary"
                         android:textSize="16sp"
                         android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnFillWidth"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:layout_marginEnd="4dp"
+                        android:background="@drawable/bg_input"
+                        android:minWidth="0dp"
+                        android:paddingStart="9dp"
+                        android:paddingEnd="9dp"
+                        android:text="@string/toolbar_fill"
+                        android:textAllCaps="false"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/btnRotateVideo"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:layout_marginEnd="4dp"
+                        android:background="@drawable/bg_input"
+                        android:minWidth="0dp"
+                        android:paddingStart="9dp"
+                        android:paddingEnd="9dp"
+                        android:text="@string/toolbar_rotate"
+                        android:textAllCaps="false"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp" />
 
                     <Button
                         android:id="@+id/btnPanMode"

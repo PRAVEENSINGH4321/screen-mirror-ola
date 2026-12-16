@@ -45,6 +45,8 @@
     <string name="toolbar_zoom_out">−</string>
     <string name="toolbar_zoom_reset">1.0x</string>
     <string name="toolbar_zoom_in">+</string>
+    <string name="toolbar_fill">Fill</string>
+    <string name="toolbar_rotate">Rot</string>
     <string name="toolbar_pan">Pan</string>
     <string name="toolbar_horizontal">Horiz</string>
     <string name="toolbar_back">Back</string>

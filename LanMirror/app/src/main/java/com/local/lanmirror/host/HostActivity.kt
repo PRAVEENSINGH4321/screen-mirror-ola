@@ -20,9 +20,12 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.local.lanmirror.R
 import com.local.lanmirror.databinding.ActivityHostBinding
+import com.local.lanmirror.input.InputBridgeProvider
 import com.local.lanmirror.input.RemoteControlAccessibilityService
 import com.local.lanmirror.network.LanDiscovery
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.security.SecureRandom
 
 class HostActivity : AppCompatActivity() {
@@ -240,27 +243,36 @@ class HostActivity : AppCompatActivity() {
     }
 
     private fun refreshTouchStatus() {
-        val active = RemoteControlAccessibilityService.isEnabled()
-        val settingOn = RemoteControlAccessibilityService.isSettingEnabled(this)
+        lifecycleScope.launch {
+            val (settingOn, active) = withContext(Dispatchers.IO) {
+                val enabledInSettings = RemoteControlAccessibilityService.isSettingEnabled(this@HostActivity)
+                val alive = if (enabledInSettings) {
+                    InputBridgeProvider.isServiceActive(this@HostActivity)
+                } else {
+                    false
+                }
+                enabledInSettings to alive
+            }
 
-        when {
-            active -> {
-                binding.tvTouchStatus.text = getString(R.string.host_touch_enabled)
-                binding.tvTouchStatus.setTextColor(
-                    ContextCompat.getColor(this, R.color.accent_host)
-                )
-            }
-            settingOn -> {
-                binding.tvTouchStatus.text = getString(R.string.host_touch_malfunctioning)
-                binding.tvTouchStatus.setTextColor(
-                    ContextCompat.getColor(this, R.color.accent_danger)
-                )
-            }
-            else -> {
-                binding.tvTouchStatus.text = getString(R.string.host_touch_disabled)
-                binding.tvTouchStatus.setTextColor(
-                    ContextCompat.getColor(this, R.color.text_secondary)
-                )
+            when {
+                active -> {
+                    binding.tvTouchStatus.text = getString(R.string.host_touch_enabled)
+                    binding.tvTouchStatus.setTextColor(
+                        ContextCompat.getColor(this@HostActivity, R.color.accent_host)
+                    )
+                }
+                settingOn -> {
+                    binding.tvTouchStatus.text = getString(R.string.host_touch_malfunctioning)
+                    binding.tvTouchStatus.setTextColor(
+                        ContextCompat.getColor(this@HostActivity, R.color.accent_danger)
+                    )
+                }
+                else -> {
+                    binding.tvTouchStatus.text = getString(R.string.host_touch_disabled)
+                    binding.tvTouchStatus.setTextColor(
+                        ContextCompat.getColor(this@HostActivity, R.color.text_secondary)
+                    )
+                }
             }
         }
     }

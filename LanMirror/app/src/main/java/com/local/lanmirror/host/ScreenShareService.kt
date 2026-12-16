@@ -23,7 +23,7 @@ import android.view.Display
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.local.lanmirror.R
-import com.local.lanmirror.input.RemoteControlAccessibilityService
+import com.local.lanmirror.input.InputBridgeProvider
 import com.local.lanmirror.network.LanDiscovery
 import com.local.lanmirror.network.Protocol
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -343,14 +343,12 @@ class ScreenShareService : Service() {
                 when (packet.type) {
                     Protocol.TYPE_TOUCH_EVENT -> {
                         val touch = Protocol.decodeTouchEvent(packet.payload)
-                        RemoteControlAccessibilityService.instance
-                            ?.injectTouch(touch.action, touch.normX, touch.normY)
+                        InputBridgeProvider.sendTouch(this, touch.action, touch.normX, touch.normY)
                     }
 
                     Protocol.TYPE_GLOBAL_ACTION -> {
                         val navAction = Protocol.decodeGlobalAction(packet.payload)
-                        RemoteControlAccessibilityService.instance
-                            ?.performNavAction(navAction)
+                        InputBridgeProvider.sendNavAction(this, navAction)
                     }
                 }
             }
@@ -412,17 +410,22 @@ class ScreenShareService : Service() {
     }
 
     private fun readDisplayMetrics(): Triple<Int, Int, Int> {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val densityDpi = resources.displayMetrics.densityDpi
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.currentWindowMetrics.bounds
-            Triple(bounds.width(), bounds.height(), densityDpi)
-        } else {
-            val metrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(metrics)
-            Triple(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        if (display != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val displayContext = createDisplayContext(display)
+            val wm = displayContext.getSystemService(WindowManager::class.java)
+            val bounds = wm?.currentWindowMetrics?.bounds
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                return Triple(bounds.width(), bounds.height(), densityDpi)
+            }
         }
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(metrics)
+        return Triple(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
     }
 
     private fun stopSharing() {
@@ -484,6 +487,7 @@ class ScreenShareService : Service() {
         } catch (_: Exception) {
         }
         mediaProjection = null
+        InputBridgeProvider.releaseClient()
 
         _state.value = HostSessionState(isRunning = false)
     }

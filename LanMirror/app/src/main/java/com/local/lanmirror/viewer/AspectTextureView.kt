@@ -1,14 +1,15 @@
 package com.local.lanmirror.viewer
 
 import android.content.Context
+import android.graphics.Matrix
 import android.util.AttributeSet
 import android.view.TextureView
 import kotlin.math.roundToInt
 
 /**
  * TextureView that sizes itself to preserve the Host stream's aspect ratio
- * and supports smooth hardware-accelerated zoom & pan transforms underneath
- * floating UI overlays.
+ * (including 90/270-degree stream rotation) and supports smooth hardware-accelerated
+ * zoom & pan transforms underneath floating UI overlays.
  */
 class AspectTextureView @JvmOverloads constructor(
     context: Context,
@@ -18,6 +19,8 @@ class AspectTextureView @JvmOverloads constructor(
 
     private var videoWidth = 9
     private var videoHeight = 16
+    var videoRotation: Int = 0
+        private set
 
     fun setAspectRatio(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
@@ -25,6 +28,14 @@ class AspectTextureView @JvmOverloads constructor(
         videoWidth = width
         videoHeight = height
         requestLayout()
+    }
+
+    fun setVideoRotation(degrees: Int) {
+        val normalized = ((degrees % 360) + 360) % 360
+        if (videoRotation == normalized) return
+        videoRotation = normalized
+        requestLayout()
+        applyTextureTransform(width, height)
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -35,8 +46,12 @@ class AspectTextureView @JvmOverloads constructor(
             return
         }
 
+        val swapped = videoRotation == 90 || videoRotation == 270
+        val effW = if (swapped) videoHeight else videoWidth
+        val effH = if (swapped) videoWidth else videoHeight
+
         val viewRatio = maxW.toFloat() / maxH.toFloat()
-        val videoRatio = videoWidth.toFloat() / videoHeight.toFloat()
+        val videoRatio = effW.toFloat() / effH.toFloat()
 
         val measuredW: Int
         val measuredH: Int
@@ -48,5 +63,29 @@ class AspectTextureView @JvmOverloads constructor(
             measuredW = (maxH * videoRatio).roundToInt().coerceAtLeast(1)
         }
         setMeasuredDimension(measuredW, measuredH)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        applyTextureTransform(w, h)
+    }
+
+    private fun applyTextureTransform(viewW: Int, viewH: Int) {
+        if (viewW <= 0 || viewH <= 0) return
+        val matrix = Matrix()
+        if (videoRotation != 0) {
+            val cx = viewW / 2f
+            val cy = viewH / 2f
+            matrix.postTranslate(-cx, -cy)
+            matrix.postRotate(videoRotation.toFloat())
+            if (videoRotation == 90 || videoRotation == 270) {
+                matrix.postScale(
+                    viewW.toFloat() / viewH.toFloat(),
+                    viewH.toFloat() / viewW.toFloat()
+                )
+            }
+            matrix.postTranslate(cx, cy)
+        }
+        setTransform(matrix)
     }
 }

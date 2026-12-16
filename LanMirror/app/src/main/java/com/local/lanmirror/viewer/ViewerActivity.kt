@@ -43,6 +43,7 @@ class ViewerActivity : AppCompatActivity() {
     companion object {
         private const val PREFS_NAME = "lanmirror_prefs"
         private const val KEY_HORIZONTAL_VIEW = "horizontal_view"
+        private const val KEY_VIDEO_ROTATION = "video_rotation_deg"
         private const val KEY_LAST_PIN = "viewer_last_pin"
         private const val MIN_ZOOM = 1.0f
         private const val MAX_ZOOM = 4.0f
@@ -71,12 +72,13 @@ class ViewerActivity : AppCompatActivity() {
     private var networkThread: Thread? = null
     private var sendExecutor: ExecutorService? = null
 
-    // Zoom & pan state
+    // Zoom, pan & orientation state
     private var zoomScale = MIN_ZOOM
     private var panX = 0f
     private var panY = 0f
     private var panModeEnabled = false
     private var horizontalViewEnabled = false
+    private var videoRotationDegrees = 0
 
     // Touch tracking state
     private lateinit var scaleDetector: ScaleGestureDetector
@@ -100,7 +102,9 @@ class ViewerActivity : AppCompatActivity() {
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         horizontalViewEnabled = prefs.getBoolean(KEY_HORIZONTAL_VIEW, false)
+        videoRotationDegrees = prefs.getInt(KEY_VIDEO_ROTATION, 0)
         applyHorizontalOrientation()
+        binding.textureView.setVideoRotation(videoRotationDegrees)
         prefs.getString(KEY_LAST_PIN, null)?.let { savedPin ->
             if (savedPin.length == 4) {
                 binding.etPin.setText(savedPin)
@@ -344,6 +348,12 @@ class ViewerActivity : AppCompatActivity() {
         binding.btnZoomReset.setOnClickListener {
             resetZoomAndPan()
         }
+        binding.btnFillWidth.setOnClickListener {
+            toggleFillWidth()
+        }
+        binding.btnRotateVideo.setOnClickListener {
+            cycleVideoRotation()
+        }
         binding.btnPanMode.setOnClickListener {
             panModeEnabled = !panModeEnabled
             updateToolbarModeButtons()
@@ -422,9 +432,43 @@ class ViewerActivity : AppCompatActivity() {
 
         val viewX = (screenX - cw / 2f - panX) / zoomScale + vw / 2f
         val viewY = (screenY - ch / 2f - panY) / zoomScale + vh / 2f
-        val normX = (viewX / vw).coerceIn(0f, 1f)
-        val normY = (viewY / vh).coerceIn(0f, 1f)
-        return normX to normY
+        val u = (viewX / vw).coerceIn(0f, 1f)
+        val v = (viewY / vh).coerceIn(0f, 1f)
+        return when (videoRotationDegrees) {
+            90 -> v to (1f - u)
+            180 -> (1f - u) to (1f - v)
+            270 -> (1f - v) to u
+            else -> u to v
+        }
+    }
+
+    private fun toggleFillWidth() {
+        val cw = binding.streamContainer.width.toFloat()
+        val vw = binding.textureView.width.toFloat()
+        if (cw <= 0f || vw <= 0f) return
+
+        val fillScale = (cw / vw).coerceIn(MIN_ZOOM, MAX_ZOOM)
+        if (abs(zoomScale - fillScale) < 0.05f || fillScale <= MIN_ZOOM + 0.05f) {
+            resetZoomAndPan()
+        } else {
+            zoomScale = fillScale
+            panX = 0f
+            panY = 0f
+            applyZoomAndPan()
+            updateToolbarModeButtons()
+        }
+    }
+
+    private fun cycleVideoRotation() {
+        videoRotationDegrees = (videoRotationDegrees + 90) % 360
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_VIDEO_ROTATION, videoRotationDegrees)
+            .apply()
+        binding.textureView.setVideoRotation(videoRotationDegrees)
+        resetZoomAndPan()
+        binding.textureView.post { applyZoomAndPan() }
+        updateToolbarModeButtons()
     }
 
     private fun setHorizontalViewEnabled(enabled: Boolean) {
@@ -442,7 +486,7 @@ class ViewerActivity : AppCompatActivity() {
 
     private fun applyHorizontalOrientation() {
         requestedOrientation = if (horizontalViewEnabled) {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
         } else {
             ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
@@ -455,6 +499,14 @@ class ViewerActivity : AppCompatActivity() {
         binding.btnToggleHorizontal.setBackgroundResource(
             if (horizontalViewEnabled) R.drawable.bg_btn_viewer else R.drawable.bg_input
         )
+        binding.btnRotateVideo.setBackgroundResource(
+            if (videoRotationDegrees != 0) R.drawable.bg_btn_viewer else R.drawable.bg_input
+        )
+        binding.btnRotateVideo.text = if (videoRotationDegrees == 0) {
+            getString(R.string.toolbar_rotate)
+        } else {
+            "${videoRotationDegrees}°"
+        }
     }
 
     private fun refreshHotspotGateway() {
