@@ -43,6 +43,7 @@ class ViewerActivity : AppCompatActivity() {
     companion object {
         private const val PREFS_NAME = "lanmirror_prefs"
         private const val KEY_HORIZONTAL_VIEW = "horizontal_view"
+        private const val KEY_LAST_PIN = "viewer_last_pin"
         private const val MIN_ZOOM = 1.0f
         private const val MAX_ZOOM = 4.0f
     }
@@ -100,6 +101,11 @@ class ViewerActivity : AppCompatActivity() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         horizontalViewEnabled = prefs.getBoolean(KEY_HORIZONTAL_VIEW, false)
         applyHorizontalOrientation()
+        prefs.getString(KEY_LAST_PIN, null)?.let { savedPin ->
+            if (savedPin.length == 4) {
+                binding.etPin.setText(savedPin)
+            }
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -564,7 +570,11 @@ class ViewerActivity : AppCompatActivity() {
                 return
             }
 
-            // Auth passed -> enter full-screen mirroring
+            // Auth passed -> save PIN and enter full-screen mirroring
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_LAST_PIN, pin)
+                .apply()
             isConnecting.set(false)
             isConnected.set(true)
             runOnUiThread {

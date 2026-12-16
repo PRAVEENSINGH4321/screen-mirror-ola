@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
 import android.widget.Toast
@@ -26,8 +27,17 @@ import java.security.SecureRandom
 
 class HostActivity : AppCompatActivity() {
 
+    companion object {
+        private const val PREFS_NAME = "lanmirror_prefs"
+        private const val KEY_USE_FIXED_PIN = "host_use_fixed_pin"
+        private const val KEY_FIXED_PIN = "host_fixed_pin"
+        private const val DEFAULT_FIXED_PIN = "1234"
+    }
+
     private lateinit var binding: ActivityHostBinding
-    private var generatedPin: String = generatePin()
+    private var useFixedPin = true
+    private var fixedPin = DEFAULT_FIXED_PIN
+    private var activeSessionPin = DEFAULT_FIXED_PIN
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -43,7 +53,7 @@ class HostActivity : AppCompatActivity() {
                 action = ScreenShareService.ACTION_START
                 putExtra(ScreenShareService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(ScreenShareService.EXTRA_RESULT_DATA, result.data)
-                putExtra(ScreenShareService.EXTRA_PIN, generatedPin)
+                putExtra(ScreenShareService.EXTRA_PIN, activeSessionPin)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
         } else {
@@ -56,10 +66,15 @@ class HostActivity : AppCompatActivity() {
         binding = ActivityHostBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        loadPinPreferences()
+        setupPinControls()
+
         binding.btnBack.setOnClickListener { finish() }
 
         binding.btnStartShare.setOnClickListener {
-            generatedPin = generatePin()
+            activeSessionPin = resolveSessionPinForStart()
+            binding.tvSessionPin.text = activeSessionPin
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
@@ -81,6 +96,14 @@ class HostActivity : AppCompatActivity() {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
+        binding.btnBatteryOptimization.setOnClickListener {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
+            }
+        }
+
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 ScreenShareService.state.collect { session ->
@@ -93,7 +116,79 @@ class HostActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshTouchStatus()
+        refreshBatteryStatus()
         renderSessionState(ScreenShareService.state.value)
+    }
+
+    private fun loadPinPreferences() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        useFixedPin = prefs.getBoolean(KEY_USE_FIXED_PIN, true)
+        fixedPin = prefs.getString(KEY_FIXED_PIN, DEFAULT_FIXED_PIN)
+            ?.takeIf { it.length == 4 && it.all(Char::isDigit) }
+            ?: DEFAULT_FIXED_PIN
+        activeSessionPin = if (useFixedPin) fixedPin else generatePin()
+    }
+
+    private fun setupPinControls() {
+        binding.etFixedPin.setText(fixedPin)
+        if (useFixedPin) {
+            binding.rbPinFixed.isChecked = true
+            binding.layoutFixedPinEdit.visibility = View.VISIBLE
+        } else {
+            binding.rbPinRandom.isChecked = true
+            binding.layoutFixedPinEdit.visibility = View.GONE
+        }
+
+        binding.rgPinMode.setOnCheckedChangeListener { _, checkedId ->
+            useFixedPin = checkedId == R.id.rbPinFixed
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_USE_FIXED_PIN, useFixedPin)
+                .apply()
+
+            binding.layoutFixedPinEdit.visibility = if (useFixedPin) View.VISIBLE else View.GONE
+            if (!ScreenShareService.state.value.isRunning) {
+                activeSessionPin = if (useFixedPin) fixedPin else generatePin()
+                binding.tvSessionPin.text = activeSessionPin
+            }
+        }
+
+        binding.btnSaveFixedPin.setOnClickListener {
+            val entered = binding.etFixedPin.text?.toString()?.trim().orEmpty()
+            if (entered.length != 4 || !entered.all(Char::isDigit)) {
+                Toast.makeText(this, getString(R.string.host_pin_invalid), Toast.LENGTH_SHORT).show()
+                binding.etFixedPin.requestFocus()
+                return@setOnClickListener
+            }
+            fixedPin = entered
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_USE_FIXED_PIN, true)
+                .putString(KEY_FIXED_PIN, fixedPin)
+                .apply()
+            useFixedPin = true
+            binding.rbPinFixed.isChecked = true
+            if (!ScreenShareService.state.value.isRunning) {
+                activeSessionPin = fixedPin
+                binding.tvSessionPin.text = activeSessionPin
+            }
+            Toast.makeText(this, getString(R.string.host_pin_saved), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun resolveSessionPinForStart(): String {
+        if (useFixedPin) {
+            val typed = binding.etFixedPin.text?.toString()?.trim().orEmpty()
+            if (typed.length == 4 && typed.all(Char::isDigit)) {
+                fixedPin = typed
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_FIXED_PIN, fixedPin)
+                    .apply()
+            }
+            return fixedPin
+        }
+        return generatePin()
     }
 
     private fun launchScreenCapturePrompt() {
@@ -113,12 +208,14 @@ class HostActivity : AppCompatActivity() {
             "Enable Wi-Fi or Hotspot"
         }
 
-        val activePin = if (session.isRunning && session.pin.isNotEmpty()) {
+        val displayPin = if (session.isRunning && session.pin.isNotEmpty()) {
             session.pin
         } else {
-            generatedPin
+            activeSessionPin
         }
-        binding.tvSessionPin.text = activePin
+        binding.tvSessionPin.text = displayPin
+
+        binding.layoutPinOptions.visibility = if (session.isRunning) View.GONE else View.VISIBLE
 
         when {
             session.errorMessage != null -> {
@@ -143,16 +240,35 @@ class HostActivity : AppCompatActivity() {
     }
 
     private fun refreshTouchStatus() {
-        val enabled = RemoteControlAccessibilityService.isEnabled()
-        binding.tvTouchStatus.text = getString(
-            if (enabled) R.string.host_touch_enabled else R.string.host_touch_disabled
-        )
-        binding.tvTouchStatus.setTextColor(
-            ContextCompat.getColor(
-                this,
-                if (enabled) R.color.accent_host else R.color.text_secondary
-            )
-        )
+        val active = RemoteControlAccessibilityService.isEnabled()
+        val settingOn = RemoteControlAccessibilityService.isSettingEnabled(this)
+
+        when {
+            active -> {
+                binding.tvTouchStatus.text = getString(R.string.host_touch_enabled)
+                binding.tvTouchStatus.setTextColor(
+                    ContextCompat.getColor(this, R.color.accent_host)
+                )
+            }
+            settingOn -> {
+                binding.tvTouchStatus.text = getString(R.string.host_touch_malfunctioning)
+                binding.tvTouchStatus.setTextColor(
+                    ContextCompat.getColor(this, R.color.accent_danger)
+                )
+            }
+            else -> {
+                binding.tvTouchStatus.text = getString(R.string.host_touch_disabled)
+                binding.tvTouchStatus.setTextColor(
+                    ContextCompat.getColor(this, R.color.text_secondary)
+                )
+            }
+        }
+    }
+
+    private fun refreshBatteryStatus() {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val ignoring = pm?.isIgnoringBatteryOptimizations(packageName) ?: true
+        binding.btnBatteryOptimization.visibility = if (ignoring) View.GONE else View.VISIBLE
     }
 
     private fun generatePin(): String {

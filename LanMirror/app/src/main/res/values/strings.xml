@@ -15,9 +15,17 @@
     <string name="host_status_streaming">Status: Streaming to %1$s</string>
     <string name="host_btn_start">Start Screen Share</string>
     <string name="host_btn_stop">Stop Sharing</string>
-    <string name="host_touch_enabled">Remote Touch: Enabled</string>
+    <string name="host_pin_mode_fixed">Always keep same PIN (Fixed)</string>
+    <string name="host_pin_mode_random">Change PIN every session (Random)</string>
+    <string name="host_pin_custom_hint">Set 4-digit PIN</string>
+    <string name="host_pin_save">Save</string>
+    <string name="host_pin_invalid">Enter a 4-digit PIN</string>
+    <string name="host_pin_saved">Fixed PIN saved</string>
+    <string name="host_touch_enabled">Remote Touch: Enabled &amp; Active</string>
+    <string name="host_touch_malfunctioning">Remote Touch: Stopped by OS — Toggle Off &amp; On in Settings</string>
     <string name="host_touch_disabled">Remote Touch: Disabled (View-Only)</string>
-    <string name="host_btn_enable_touch">Enable Remote Touch (Optional)</string>
+    <string name="host_btn_enable_touch">Enable / Fix Remote Touch</string>
+    <string name="host_btn_battery_unrestricted">Allow Background Battery (Keeps Touch Alive)</string>
 
     <string name="viewer_title">Viewer Mode (Dashboard)</string>
     <string name="viewer_hotspot_btn">Connect to Hotspot Host (%1$s)</string>
