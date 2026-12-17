@@ -75,6 +75,9 @@ class ScreenShareService : Service() {
         const val EXTRA_RESULT_DATA = "extra_result_data"
         const val EXTRA_PIN = "extra_pin"
         const val EXTRA_FORCE_LANDSCAPE = "extra_force_landscape"
+        const val EXTRA_DIM_SCREEN = "extra_dim_screen"
+        const val EXTRA_QUALITY_SHORT_EDGE = "extra_quality_short_edge"
+        const val EXTRA_QUALITY_BITRATE = "extra_quality_bitrate"
 
         private val _state = MutableStateFlow(HostSessionState())
         val state: StateFlow<HostSessionState> = _state.asStateFlow()
@@ -111,6 +114,8 @@ class ScreenShareService : Service() {
     private var currentDisplayWidth = 0
     private var currentDisplayHeight = 0
     private var currentDisplayDpi = DisplayMetrics.DENSITY_HIGH
+    private var configuredShortEdge = 720
+    private var configuredBitrate = H264Encoder.DEFAULT_BITRATE
     private var encoderRecoveryCount = 0
 
     private val projectionCallback = object : MediaProjection.Callback() {
@@ -142,7 +147,8 @@ class ScreenShareService : Service() {
             ACTION_SET_ORIENTATION -> {
                 if (isRunning.get()) {
                     val forceLandscape = intent.getBooleanExtra(EXTRA_FORCE_LANDSCAPE, false)
-                    applyOrientationOverlay(forceLandscape)
+                    val dimScreen = intent.getBooleanExtra(EXTRA_DIM_SCREEN, false)
+                    applyOverlayOptions(forceLandscape, dimScreen)
                 }
                 return START_NOT_STICKY
             }
@@ -157,6 +163,9 @@ class ScreenShareService : Service() {
                 }
                 val pin = intent.getStringExtra(EXTRA_PIN) ?: "0000"
                 val forceLandscape = intent.getBooleanExtra(EXTRA_FORCE_LANDSCAPE, false)
+                val dimScreen = intent.getBooleanExtra(EXTRA_DIM_SCREEN, false)
+                val shortEdge = intent.getIntExtra(EXTRA_QUALITY_SHORT_EDGE, 720)
+                val bitrate = intent.getIntExtra(EXTRA_QUALITY_BITRATE, H264Encoder.DEFAULT_BITRATE)
 
                 if (resultCode != Activity.RESULT_OK || resultData == null) {
                     Log.e(TAG, "Invalid MediaProjection result")
@@ -164,7 +173,7 @@ class ScreenShareService : Service() {
                     return START_NOT_STICKY
                 }
 
-                startSharing(resultCode, resultData, pin, forceLandscape)
+                startSharing(resultCode, resultData, pin, forceLandscape, dimScreen, shortEdge, bitrate)
             }
         }
         return START_NOT_STICKY
@@ -174,13 +183,18 @@ class ScreenShareService : Service() {
         resultCode: Int,
         resultData: Intent,
         pin: String,
-        forceLandscape: Boolean
+        forceLandscape: Boolean,
+        dimScreen: Boolean,
+        shortEdge: Int,
+        bitrate: Int
     ) {
         if (isRunning.get()) {
             stopSharingInternal()
         }
 
         sessionPin = pin
+        configuredShortEdge = shortEdge.coerceIn(360, 1080)
+        configuredBitrate = bitrate.coerceIn(500_000, 8_000_000)
 
         // Android 14/15 requirement: startForeground with FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         // MUST be called BEFORE mediaProjectionManager.getMediaProjection().
@@ -197,7 +211,7 @@ class ScreenShareService : Service() {
         }
 
         acquireWakeAndWifiLocks()
-        applyOrientationOverlay(forceLandscape)
+        applyOverlayOptions(forceLandscape, dimScreen)
 
         val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = try {
@@ -205,7 +219,7 @@ class ScreenShareService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "getMediaProjection failed", e)
             releaseWakeAndWifiLocks()
-            applyOrientationOverlay(false)
+            applyOverlayOptions(false, false)
             _state.value = HostSessionState(
                 isRunning = false,
                 errorMessage = "Screen capture permission failed: ${e.message}"
@@ -216,7 +230,7 @@ class ScreenShareService : Service() {
 
         if (projection == null) {
             releaseWakeAndWifiLocks()
-            applyOrientationOverlay(false)
+            applyOverlayOptions(false, false)
             _state.value = HostSessionState(
                 isRunning = false,
                 errorMessage = "MediaProjection returned null"
@@ -239,7 +253,7 @@ class ScreenShareService : Service() {
         } catch (t: Throwable) {
             Log.e(TAG, "Failed starting H264Encoder", t)
             releaseWakeAndWifiLocks()
-            applyOrientationOverlay(false)
+            applyOverlayOptions(false, false)
             try {
                 projection.unregisterCallback(projectionCallback)
                 projection.stop()
@@ -290,12 +304,12 @@ class ScreenShareService : Service() {
     }
 
     private fun createEncoderWithFallback(rawW: Int, rawH: Int): H264Encoder {
-        val targets = intArrayOf(720, 540, 480)
+        val targets = intArrayOf(configuredShortEdge, 540, 480).distinct()
         var lastError: Throwable? = null
         for (target in targets) {
             val (encW, encH) = H264Encoder.calculateScaledSize(rawW, rawH, target)
             try {
-                return createAndStartEncoder(encW, encH)
+                return createAndStartEncoder(encW, encH, configuredBitrate)
             } catch (t: Throwable) {
                 Log.w(TAG, "Encoder failed for ${encW}x${encH}, trying lower resolution", t)
                 lastError = t
@@ -304,10 +318,11 @@ class ScreenShareService : Service() {
         throw lastError ?: IllegalStateException("Unable to configure H.264 encoder")
     }
 
-    private fun createAndStartEncoder(width: Int, height: Int): H264Encoder {
+    private fun createAndStartEncoder(width: Int, height: Int, bitrate: Int): H264Encoder {
         return H264Encoder(
             width = width,
             height = height,
+            bitrate = bitrate,
             onCodecConfig = { w, h, csd ->
                 val payload = Protocol.encodeVideoConfig(w, h, csd)
                 enqueueForActiveViewer(Protocol.TYPE_VIDEO_CONFIG, payload, isConfig = true)
@@ -562,9 +577,10 @@ class ScreenShareService : Service() {
         }
     }
 
-    private fun applyOrientationOverlay(forceLandscape: Boolean) {
+    private fun applyOverlayOptions(forceLandscape: Boolean, dimScreen: Boolean) {
         mainHandler.post {
-            if (!forceLandscape || !Settings.canDrawOverlays(this)) {
+            val needsOverlay = (forceLandscape || dimScreen) && Settings.canDrawOverlays(this)
+            if (!needsOverlay) {
                 val existing = orientationOverlayView
                 val existingWm = overlayWindowManager
                     ?: (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
@@ -578,18 +594,6 @@ class ScreenShareService : Service() {
                 overlayWindowManager = null
                 return@post
             }
-
-            if (orientationOverlayView != null) return@post
-
-            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
-            val overlayContext: Context = if (display != null) {
-                createDisplayContext(display)
-            } else {
-                this
-            }
-            val wm = overlayContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-                ?: return@post
 
             val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -611,8 +615,40 @@ class ScreenShareService : Service() {
                 gravity = Gravity.TOP or Gravity.START
                 x = 0
                 y = 0
-                screenOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                screenOrientation = if (forceLandscape) {
+                    ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+                screenBrightness = if (dimScreen) {
+                    0.01f
+                } else {
+                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                }
             }
+
+            val existingView = orientationOverlayView
+            val existingWm = overlayWindowManager
+            if (existingView != null && existingWm != null) {
+                try {
+                    existingWm.updateViewLayout(existingView, params)
+                    Log.i(TAG, "Updated Host overlay (landscape=$forceLandscape, dim=$dimScreen)")
+                    return@post
+                } catch (_: Throwable) {
+                    orientationOverlayView = null
+                    overlayWindowManager = null
+                }
+            }
+
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val overlayContext: Context = if (display != null) {
+                createDisplayContext(display)
+            } else {
+                this
+            }
+            val wm = overlayContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                ?: return@post
 
             try {
                 val view = View(overlayContext).apply {
@@ -621,9 +657,9 @@ class ScreenShareService : Service() {
                 wm.addView(view, params)
                 orientationOverlayView = view
                 overlayWindowManager = wm
-                Log.i(TAG, "Applied Host Orientation Manager (Landscape)")
+                Log.i(TAG, "Applied Host overlay (landscape=$forceLandscape, dim=$dimScreen)")
             } catch (t: Throwable) {
-                Log.w(TAG, "Failed adding orientation overlay", t)
+                Log.w(TAG, "Failed adding display overlay", t)
             }
         }
     }
@@ -707,12 +743,12 @@ class ScreenShareService : Service() {
 
     private fun stopSharingInternal() {
         if (!isRunning.get() && mediaProjection == null && serverSocket == null) {
-            applyOrientationOverlay(false)
+            applyOverlayOptions(false, false)
             releaseWakeAndWifiLocks()
             return
         }
         isRunning.set(false)
-        applyOrientationOverlay(false)
+        applyOverlayOptions(false, false)
 
         try {
             val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager

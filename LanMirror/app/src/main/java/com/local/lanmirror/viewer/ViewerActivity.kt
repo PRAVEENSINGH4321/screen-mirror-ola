@@ -6,6 +6,8 @@ import android.graphics.SurfaceTexture
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -46,11 +48,13 @@ class ViewerActivity : AppCompatActivity() {
     companion object {
         private const val PREFS_NAME = "lanmirror_prefs"
         private const val KEY_LAST_PIN = "viewer_last_pin"
+        private const val KEY_AUTO_CONNECT = "viewer_auto_connect"
         private const val MIN_ZOOM = 1.0f
         private const val MAX_ZOOM = 4.0f
         private const val SOCKET_READ_TIMEOUT_MS = 12_000
         private const val MAX_RECONNECT_ATTEMPTS = 20
         private const val RECONNECT_DELAY_MS = 1_500L
+        private const val TOOLBAR_AUTO_HIDE_MS = 4_000L
     }
 
     private lateinit var binding: ActivityViewerBinding
@@ -84,6 +88,15 @@ class ViewerActivity : AppCompatActivity() {
     private var networkThread: Thread? = null
     private var sendExecutor: ExecutorService? = null
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var autoConnectEnabled = false
+    private var autoConnectAttemptedThisLaunch = false
+    private val autoCollapseRunnable = Runnable {
+        if (!isDestroyed && !isFinishing) {
+            binding.toolbarActionsScroll.visibility = View.GONE
+        }
+    }
+
     // Zoom & pan state
     private var zoomScale = MIN_ZOOM
     private var panX = 0f
@@ -116,6 +129,7 @@ class ViewerActivity : AppCompatActivity() {
                 binding.etPin.setText(savedPin)
             }
         }
+        autoConnectEnabled = prefs.getBoolean(KEY_AUTO_CONNECT, false)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -135,6 +149,16 @@ class ViewerActivity : AppCompatActivity() {
         super.onResume()
         refreshHotspotGateway()
         if (!isConnected.get() && !isConnecting.get()) {
+            val gw = hotspotGatewayIp
+            val pin = binding.etPin.text?.toString()?.trim().orEmpty()
+            if (autoConnectEnabled && !autoConnectAttemptedThisLaunch &&
+                !gw.isNullOrBlank() && pin.length == 4
+            ) {
+                autoConnectAttemptedThisLaunch = true
+                binding.etHostIp.setText(gw)
+                attemptConnect(gw, Protocol.DEFAULT_PORT)
+                return
+            }
             startHostDiscovery()
         }
     }
@@ -145,6 +169,7 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(autoCollapseRunnable)
         disconnect(null)
         lanDiscovery.stopDiscovery()
         super.onDestroy()
@@ -152,6 +177,15 @@ class ViewerActivity : AppCompatActivity() {
 
     private fun setupPreConnectUi() {
         binding.btnBack.setOnClickListener { finish() }
+
+        binding.cbAutoConnect.isChecked = autoConnectEnabled
+        binding.cbAutoConnect.setOnCheckedChangeListener { _, isChecked ->
+            autoConnectEnabled = isChecked
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_AUTO_CONNECT, autoConnectEnabled)
+                .apply()
+        }
 
         binding.btnRefreshNetwork.setOnClickListener {
             refreshHotspotGateway()
@@ -332,34 +366,69 @@ class ViewerActivity : AppCompatActivity() {
 
         binding.btnToolbarToggle.setOnClickListener {
             val scroll = binding.toolbarActionsScroll
-            scroll.visibility = if (scroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            if (scroll.visibility == View.VISIBLE) {
+                mainHandler.removeCallbacks(autoCollapseRunnable)
+                scroll.visibility = View.GONE
+            } else {
+                scroll.visibility = View.VISIBLE
+                scheduleToolbarAutoCollapse()
+            }
         }
 
         binding.btnZoomIn.setOnClickListener {
             zoomScale = (zoomScale + 0.5f).coerceIn(MIN_ZOOM, MAX_ZOOM)
             applyZoomAndPan()
+            scheduleToolbarAutoCollapse()
         }
         binding.btnZoomOut.setOnClickListener {
             zoomScale = (zoomScale - 0.5f).coerceIn(MIN_ZOOM, MAX_ZOOM)
             applyZoomAndPan()
+            scheduleToolbarAutoCollapse()
         }
         binding.btnZoomReset.setOnClickListener {
             resetZoomAndPan()
+            scheduleToolbarAutoCollapse()
         }
         binding.btnFillWidth.setOnClickListener {
             toggleFillWidth()
+            scheduleToolbarAutoCollapse()
         }
         binding.btnPanMode.setOnClickListener {
             panModeEnabled = !panModeEnabled
             updateToolbarModeButtons()
+            scheduleToolbarAutoCollapse()
         }
 
-        binding.btnNavBack.setOnClickListener { sendGlobalAction(Protocol.NAV_BACK) }
-        binding.btnNavHome.setOnClickListener { sendGlobalAction(Protocol.NAV_HOME) }
-        binding.btnNavRecents.setOnClickListener { sendGlobalAction(Protocol.NAV_RECENTS) }
+        binding.btnNavNotif.setOnClickListener {
+            sendGlobalAction(Protocol.NAV_NOTIFICATIONS)
+            scheduleToolbarAutoCollapse()
+        }
+        binding.btnNavApps.setOnClickListener {
+            sendGlobalAction(Protocol.NAV_APP_DRAWER)
+            scheduleToolbarAutoCollapse()
+        }
+        binding.btnNavBack.setOnClickListener {
+            sendGlobalAction(Protocol.NAV_BACK)
+            scheduleToolbarAutoCollapse()
+        }
+        binding.btnNavHome.setOnClickListener {
+            sendGlobalAction(Protocol.NAV_HOME)
+            scheduleToolbarAutoCollapse()
+        }
+        binding.btnNavRecents.setOnClickListener {
+            sendGlobalAction(Protocol.NAV_RECENTS)
+            scheduleToolbarAutoCollapse()
+        }
         binding.btnDisconnect.setOnClickListener { disconnect("Disconnected by user") }
 
         updateToolbarModeButtons()
+    }
+
+    private fun scheduleToolbarAutoCollapse() {
+        mainHandler.removeCallbacks(autoCollapseRunnable)
+        if (binding.toolbarActionsScroll.visibility == View.VISIBLE) {
+            mainHandler.postDelayed(autoCollapseRunnable, TOOLBAR_AUTO_HIDE_MS)
+        }
     }
 
     private fun computeMidpoint(event: MotionEvent): Pair<Float, Float> {
@@ -797,6 +866,7 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private fun exitStreamingMode() {
+        mainHandler.removeCallbacks(autoCollapseRunnable)
         binding.streamContainer.visibility = View.GONE
         binding.setupContainer.visibility = View.VISIBLE
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

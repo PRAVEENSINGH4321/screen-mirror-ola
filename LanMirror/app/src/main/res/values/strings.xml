@@ -21,9 +21,14 @@
     <string name="host_pin_save">Save</string>
     <string name="host_pin_invalid">Enter a 4-digit PIN</string>
     <string name="host_pin_saved">Fixed PIN saved</string>
-    <string name="host_orientation_title">Orientation Manager</string>
+    <string name="host_quality_title">Stream Quality Preset</string>
+    <string name="host_quality_smooth">Smooth (540p · 1.5 Mbps — Lowest Heat &amp; Lag)</string>
+    <string name="host_quality_balanced">Balanced (720p · 3 Mbps — Default)</string>
+    <string name="host_quality_crisp">Crisp (720p · 5 Mbps — Sharpest Maps)</string>
+    <string name="host_orientation_title">Display &amp; Orientation Manager</string>
     <string name="host_orientation_landscape">Force Landscape Screen (Best for Scooter Dashboard)</string>
-    <string name="host_btn_overlay_permission">Allow Display Over Apps (Required for Orientation)</string>
+    <string name="host_dim_screen">Pocket Screen Dimmer (Save Phone Battery &amp; Heat)</string>
+    <string name="host_btn_overlay_permission">Allow Display Over Apps (Required for Landscape/Dimmer)</string>
     <string name="host_touch_enabled">Remote Touch: Enabled &amp; Active</string>
     <string name="host_touch_malfunctioning">Remote Touch: Stopped by OS — Toggle Off &amp; On in Settings</string>
     <string name="host_touch_disabled">Remote Touch: Disabled (View-Only)</string>
@@ -33,6 +38,7 @@
     <string name="viewer_title">Viewer Mode (Dashboard)</string>
     <string name="viewer_hotspot_btn">Connect to Hotspot Host (%1$s)</string>
     <string name="viewer_hotspot_unavailable">Hotspot gateway not detected</string>
+    <string name="viewer_auto_connect">Auto-connect to Hotspot Host on launch</string>
     <string name="viewer_discovered_title">Discovered LAN Hosts</string>
     <string name="viewer_no_hosts">Scanning local network for LanMirror hosts…</string>
     <string name="viewer_manual_ip_hint">Host IP (e.g. 192.168.43.1)</string>
@@ -50,6 +56,8 @@
     <string name="toolbar_zoom_in">+</string>
     <string name="toolbar_fill">Fill</string>
     <string name="toolbar_pan">Pan</string>
+    <string name="toolbar_notif">Notif</string>
+    <string name="toolbar_apps">Apps</string>
     <string name="toolbar_back">Back</string>
     <string name="toolbar_home">Home</string>
     <string name="toolbar_recents">Recents</string>
@@ -61,5 +69,5 @@
     <string name="notification_action_stop">Stop</string>
 
     <string name="accessibility_service_label">LanMirror Remote Touch</string>
-    <string name="accessibility_service_description">Allows a connected LanMirror Viewer (such as your scooter dashboard) to inject taps, swipes, and Back/Home/Recents navigation over your local Wi-Fi network.</string>
+    <string name="accessibility_service_description">Allows a connected LanMirror Viewer (such as your scooter dashboard) to inject taps, swipes, and Back/Home/Recents/Notification actions over your local Wi-Fi network.</string>
 </resources>

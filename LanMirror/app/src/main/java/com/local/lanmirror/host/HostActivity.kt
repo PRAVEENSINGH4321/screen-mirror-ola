@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -36,6 +37,11 @@ class HostActivity : AppCompatActivity() {
         private const val KEY_USE_FIXED_PIN = "host_use_fixed_pin"
         private const val KEY_FIXED_PIN = "host_fixed_pin"
         private const val KEY_FORCE_LANDSCAPE = "host_force_landscape"
+        private const val KEY_DIM_SCREEN = "host_dim_screen"
+        private const val KEY_QUALITY_PRESET = "host_quality_preset"
+        private const val QUALITY_SMOOTH = 0
+        private const val QUALITY_BALANCED = 1
+        private const val QUALITY_CRISP = 2
         private const val DEFAULT_FIXED_PIN = "1234"
     }
 
@@ -44,6 +50,8 @@ class HostActivity : AppCompatActivity() {
     private var fixedPin = DEFAULT_FIXED_PIN
     private var activeSessionPin = DEFAULT_FIXED_PIN
     private var forceLandscape = false
+    private var dimScreen = false
+    private var qualityPreset = QUALITY_BALANCED
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -55,12 +63,16 @@ class HostActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val (shortEdge, bitrate) = resolveQualityParams()
             val serviceIntent = Intent(this, ScreenShareService::class.java).apply {
                 action = ScreenShareService.ACTION_START
                 putExtra(ScreenShareService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(ScreenShareService.EXTRA_RESULT_DATA, result.data)
                 putExtra(ScreenShareService.EXTRA_PIN, activeSessionPin)
                 putExtra(ScreenShareService.EXTRA_FORCE_LANDSCAPE, forceLandscape)
+                putExtra(ScreenShareService.EXTRA_DIM_SCREEN, dimScreen)
+                putExtra(ScreenShareService.EXTRA_QUALITY_SHORT_EDGE, shortEdge)
+                putExtra(ScreenShareService.EXTRA_QUALITY_BITRATE, bitrate)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
         } else {
@@ -75,7 +87,8 @@ class HostActivity : AppCompatActivity() {
 
         loadPreferences()
         setupPinControls()
-        setupOrientationControls()
+        setupQualityControls()
+        setupDisplayControls()
 
         binding.btnBack.setOnClickListener { finish() }
 
@@ -127,8 +140,11 @@ class HostActivity : AppCompatActivity() {
         refreshTouchStatus()
         refreshBatteryStatus()
         renderSessionState(ScreenShareService.state.value)
-        if (forceLandscape && ScreenShareService.state.value.isRunning && Settings.canDrawOverlays(this)) {
-            sendLiveOrientationUpdate(true)
+        if (ScreenShareService.state.value.isRunning &&
+            (forceLandscape || dimScreen) &&
+            Settings.canDrawOverlays(this)
+        ) {
+            sendLiveDisplayOptions()
         }
     }
 
@@ -140,10 +156,41 @@ class HostActivity : AppCompatActivity() {
             ?: DEFAULT_FIXED_PIN
         activeSessionPin = if (useFixedPin) fixedPin else generatePin()
         forceLandscape = prefs.getBoolean(KEY_FORCE_LANDSCAPE, false)
+        dimScreen = prefs.getBoolean(KEY_DIM_SCREEN, false)
+        qualityPreset = prefs.getInt(KEY_QUALITY_PRESET, QUALITY_BALANCED)
+            .coerceIn(QUALITY_SMOOTH, QUALITY_CRISP)
     }
 
-    private fun setupOrientationControls() {
+    private fun setupQualityControls() {
+        when (qualityPreset) {
+            QUALITY_SMOOTH -> binding.rbQualitySmooth.isChecked = true
+            QUALITY_CRISP -> binding.rbQualityCrisp.isChecked = true
+            else -> binding.rbQualityBalanced.isChecked = true
+        }
+        binding.rgQualityPreset.setOnCheckedChangeListener { _, checkedId ->
+            qualityPreset = when (checkedId) {
+                R.id.rbQualitySmooth -> QUALITY_SMOOTH
+                R.id.rbQualityCrisp -> QUALITY_CRISP
+                else -> QUALITY_BALANCED
+            }
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_QUALITY_PRESET, qualityPreset)
+                .apply()
+        }
+    }
+
+    private fun resolveQualityParams(): Pair<Int, Int> {
+        return when (qualityPreset) {
+            QUALITY_SMOOTH -> 540 to 1_500_000
+            QUALITY_CRISP -> 720 to 5_000_000
+            else -> 720 to 3_000_000
+        }
+    }
+
+    private fun setupDisplayControls() {
         binding.cbForceLandscape.isChecked = forceLandscape
+        binding.cbDimScreen.isChecked = dimScreen
         refreshOverlayPermissionButton()
 
         binding.cbForceLandscape.setOnCheckedChangeListener { _, isChecked ->
@@ -157,8 +204,24 @@ class HostActivity : AppCompatActivity() {
             if (isChecked && !Settings.canDrawOverlays(this)) {
                 openOverlayPermissionSettings()
             } else if (ScreenShareService.state.value.isRunning) {
-                sendLiveOrientationUpdate(isChecked)
+                sendLiveDisplayOptions()
             }
+        }
+
+        binding.cbDimScreen.setOnCheckedChangeListener { _, isChecked ->
+            dimScreen = isChecked
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_DIM_SCREEN, dimScreen)
+                .apply()
+
+            refreshOverlayPermissionButton()
+            if (isChecked && !Settings.canDrawOverlays(this)) {
+                openOverlayPermissionSettings()
+            } else if (ScreenShareService.state.value.isRunning) {
+                sendLiveDisplayOptions()
+            }
+            applyLocalBrightnessFallback(ScreenShareService.state.value.isRunning && dimScreen)
         }
 
         binding.btnOverlayPermission.setOnClickListener {
@@ -179,16 +242,27 @@ class HostActivity : AppCompatActivity() {
     }
 
     private fun refreshOverlayPermissionButton() {
-        val needsPermission = forceLandscape && !Settings.canDrawOverlays(this)
+        val needsPermission = (forceLandscape || dimScreen) && !Settings.canDrawOverlays(this)
         binding.btnOverlayPermission.visibility = if (needsPermission) View.VISIBLE else View.GONE
     }
 
-    private fun sendLiveOrientationUpdate(landscape: Boolean) {
+    private fun sendLiveDisplayOptions() {
         val intent = Intent(this, ScreenShareService::class.java).apply {
             action = ScreenShareService.ACTION_SET_ORIENTATION
-            putExtra(ScreenShareService.EXTRA_FORCE_LANDSCAPE, landscape)
+            putExtra(ScreenShareService.EXTRA_FORCE_LANDSCAPE, forceLandscape)
+            putExtra(ScreenShareService.EXTRA_DIM_SCREEN, dimScreen)
         }
         startService(intent)
+    }
+
+    private fun applyLocalBrightnessFallback(dim: Boolean) {
+        val lp = window.attributes
+        lp.screenBrightness = if (dim) {
+            0.01f
+        } else {
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
+        window.attributes = lp
     }
 
     private fun setupPinControls() {
@@ -278,6 +352,8 @@ class HostActivity : AppCompatActivity() {
         binding.tvSessionPin.text = displayPin
 
         binding.layoutPinOptions.visibility = if (session.isRunning) View.GONE else View.VISIBLE
+        binding.cardQualityPreset.visibility = if (session.isRunning) View.GONE else View.VISIBLE
+        applyLocalBrightnessFallback(session.isRunning && dimScreen)
 
         when {
             session.errorMessage != null -> {

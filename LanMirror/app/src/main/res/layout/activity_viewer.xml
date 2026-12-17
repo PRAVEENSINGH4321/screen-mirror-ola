@@ -82,6 +82,16 @@
                     android:textColorHint="@color/text_secondary"
                     android:textSize="18sp" />
 
+                <CheckBox
+                    android:id="@+id/cbAutoConnect"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:buttonTint="@color/accent_host"
+                    android:text="@string/viewer_auto_connect"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp" />
+
                 <Button
                     android:id="@+id/btnHotspotConnect"
                     android:layout_width="match_parent"
@@ -302,6 +312,34 @@
                         android:paddingStart="9dp"
                         android:paddingEnd="9dp"
                         android:text="@string/toolbar_pan"
+                        android:textAllCaps="false"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/btnNavNotif"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:layout_marginEnd="4dp"
+                        android:background="@drawable/bg_input"
+                        android:minWidth="0dp"
+                        android:paddingStart="9dp"
+                        android:paddingEnd="9dp"
+                        android:text="@string/toolbar_notif"
+                        android:textAllCaps="false"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/btnNavApps"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:layout_marginEnd="4dp"
+                        android:background="@drawable/bg_input"
+                        android:minWidth="0dp"
+                        android:paddingStart="9dp"
+                        android:paddingEnd="9dp"
+                        android:text="@string/toolbar_apps"
                         android:textAllCaps="false"
                         android:textColor="@color/text_primary"
                         android:textSize="12sp" />

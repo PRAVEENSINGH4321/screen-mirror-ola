@@ -33,6 +33,8 @@ object Protocol {
     const val NAV_BACK: Byte = 1
     const val NAV_HOME: Byte = 2
     const val NAV_RECENTS: Byte = 3
+    const val NAV_NOTIFICATIONS: Byte = 4
+    const val NAV_APP_DRAWER: Byte = 5
 
     const val AUTH_OK = "OK"
     const val AUTH_DENIED = "DENIED"

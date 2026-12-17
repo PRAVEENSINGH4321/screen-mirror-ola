@@ -188,10 +188,15 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     fun performNavAction(action: Byte) {
         mainHandler.post {
             try {
+                if (action == Protocol.NAV_APP_DRAWER) {
+                    dispatchAppDrawerSwipe()
+                    return@post
+                }
                 val globalAction = when (action) {
                     Protocol.NAV_BACK -> GLOBAL_ACTION_BACK
                     Protocol.NAV_HOME -> GLOBAL_ACTION_HOME
                     Protocol.NAV_RECENTS -> GLOBAL_ACTION_RECENTS
+                    Protocol.NAV_NOTIFICATIONS -> GLOBAL_ACTION_NOTIFICATIONS
                     else -> return@post
                 }
                 performGlobalAction(globalAction)
@@ -199,6 +204,26 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                 Log.w(TAG, "performNavAction error", t)
             }
         }
+    }
+
+    private fun dispatchAppDrawerSwipe() {
+        if (cachedScreenW <= 0 || cachedScreenH <= 0) {
+            refreshScreenDimensions()
+        }
+        val screenW = cachedScreenW
+        val screenH = cachedScreenH
+        if (screenW <= 0 || screenH <= 0) return
+
+        resetGestureState()
+        val cx = screenW * 0.5f
+        val startY = screenH * 0.80f
+        val endY = screenH * 0.22f
+        val path = Path().apply {
+            moveTo(cx, startY)
+            lineTo(cx, endY)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 220L)
+        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, mainHandler)
     }
 
     private fun handleDown(px: Float, py: Float) {
