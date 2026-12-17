@@ -31,19 +31,19 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Debug APK
+      - name: Build Shrunk Release APK
         run: |
           if [ -f "LanMirror/gradlew" ]; then
             cd LanMirror
           fi
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease --no-daemon
 
-      - name: Upload app-debug.apk
+      - name: Upload app-release.apk
         uses: actions/upload-artifact@v4
         with:
-          name: LanMirror-debug-apk
-          path: "**/app/build/outputs/apk/debug/app-debug.apk"
+          name: LanMirror-apk
+          path: "**/app/build/outputs/apk/release/app-release.apk"
           if-no-files-found: error
 
       - name: Publish APK to Releases
@@ -54,11 +54,11 @@ jobs:
         run: |
           GRADLE_FILE=$(find . -maxdepth 3 -name "build.gradle.kts" -path "*/app/*" | head -n 1)
           VERSION=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' "$GRADLE_FILE" | head -n 1)
-          [ -z "$VERSION" ] && VERSION="2.0.0"
+          [ -z "$VERSION" ] && VERSION="2.6.0"
           TAG="v${VERSION}"
-          APK_PATH=$(find . -path "*/app/build/outputs/apk/debug/app-debug.apk" | head -n 1)
-          cp "$APK_PATH" "LanMirror-${TAG}-debug.apk"
-          gh release upload "$TAG" "$APK_PATH" "LanMirror-${TAG}-debug.apk" --clobber || \
-          gh release create "$TAG" "$APK_PATH" "LanMirror-${TAG}-debug.apk" \
+          APK_PATH=$(find . -path "*/app/build/outputs/apk/release/app-release.apk" | head -n 1)
+          cp "$APK_PATH" "LanMirror-${TAG}.apk"
+          gh release upload "$TAG" "$APK_PATH" "LanMirror-${TAG}.apk" --clobber || \
+          gh release create "$TAG" "$APK_PATH" "LanMirror-${TAG}.apk" \
             --title "LanMirror ${TAG}" \
-            --notes "LanMirror ${TAG} (fast single-tap touch, pinch zoom & pan, horizontal view)"
+            --notes "LanMirror ${TAG} (Notif/Apps buttons, Auto-Connect, Quality Presets, Pocket Dimmer, R8 Release APK)"
