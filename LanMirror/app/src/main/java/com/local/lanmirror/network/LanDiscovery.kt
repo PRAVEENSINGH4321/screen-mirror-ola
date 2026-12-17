@@ -186,6 +186,9 @@ class LanDiscovery(context: Context) {
 
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 Log.e(TAG, "NSD registration failed: $errorCode")
+                if (registrationListener === this) {
+                    registrationListener = null
+                }
                 mainHandler.post { onFailed(errorCode) }
             }
 
@@ -250,6 +253,9 @@ class LanDiscovery(context: Context) {
 
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                 Log.e(TAG, "NSD start discovery failed: $errorCode")
+                if (discoveryListener === this) {
+                    discoveryListener = null
+                }
             }
 
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {

@@ -23,7 +23,8 @@ class H264Encoder(
     private val fps: Int = DEFAULT_FPS,
     private val iFrameInterval: Int = DEFAULT_I_FRAME_INTERVAL,
     private val onCodecConfig: (width: Int, height: Int, csd: ByteArray) -> Unit,
-    private val onEncodedFrame: (frameBytes: ByteArray) -> Unit
+    private val onEncodedFrame: (frameBytes: ByteArray) -> Unit,
+    private val onEncoderError: (Throwable) -> Unit = {}
 ) {
 
     companion object {
@@ -74,39 +75,64 @@ class H264Encoder(
     fun start() {
         if (!running.compareAndSet(false, true)) return
 
-        val mediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-            )
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameInterval)
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L)
+        var mediaCodec: MediaCodec? = null
+        var createdSurface: Surface? = null
+        try {
+            mediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                )
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameInterval)
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L)
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                try {
-                    val caps = mediaCodec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                    if (caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
-                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        val caps = mediaCodec.codecInfo
+                            .getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                        if (caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
+                            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Low latency capability check failed", e)
                     }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Low latency capability check failed", e)
                 }
             }
-        }
 
-        mediaCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        inputSurface = mediaCodec.createInputSurface()
-        mediaCodec.start()
-        codec = mediaCodec
+            mediaCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            createdSurface = mediaCodec.createInputSurface()
+            mediaCodec.start()
 
-        drainThread = Thread({ drainLoop(mediaCodec) }, "LanMirror-H264Enc").apply {
-            priority = Thread.MAX_PRIORITY
-            start()
+            inputSurface = createdSurface
+            codec = mediaCodec
+
+            val startedCodec = mediaCodec
+            drainThread = Thread({ drainLoop(startedCodec) }, "LanMirror-H264Enc").apply {
+                priority = Thread.MAX_PRIORITY
+                start()
+            }
+            Log.i(TAG, "Started H.264 encoder: ${width}x${height} @ ${bitrate / 1000} kbps, ${fps}fps")
+        } catch (t: Throwable) {
+            running.set(false)
+            try {
+                createdSurface?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                mediaCodec?.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                mediaCodec?.release()
+            } catch (_: Throwable) {
+            }
+            inputSurface = null
+            codec = null
+            throw t
         }
-        Log.i(TAG, "Started H.264 encoder: ${width}x${height} @ ${bitrate / 1000} kbps, ${fps}fps")
     }
 
     fun requestSyncFrame() {
@@ -124,6 +150,7 @@ class H264Encoder(
 
     private fun drainLoop(mediaCodec: MediaCodec) {
         val bufferInfo = MediaCodec.BufferInfo()
+        var fatalError: Throwable? = null
         while (running.get()) {
             try {
                 val outIndex = mediaCodec.dequeueOutputBuffer(bufferInfo, 10_000L)
@@ -159,17 +186,33 @@ class H264Encoder(
                         }
                     }
                 }
+            } catch (e: MediaCodec.CodecException) {
+                if (running.get()) {
+                    if (e.isTransient) {
+                        Log.w(TAG, "Transient encoder CodecException, continuing", e)
+                        continue
+                    }
+                    Log.e(TAG, "Fatal encoder CodecException", e)
+                    fatalError = e
+                }
+                break
             } catch (e: IllegalStateException) {
                 if (running.get()) {
                     Log.w(TAG, "Encoder IllegalStateException during drain", e)
+                    fatalError = e
                 }
                 break
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 if (running.get()) {
-                    Log.e(TAG, "Encoder drain error", e)
+                    Log.e(TAG, "Encoder drain error", t)
+                    fatalError = t
                 }
                 break
             }
+        }
+
+        if (fatalError != null && running.get()) {
+            onEncoderError(fatalError)
         }
     }
 

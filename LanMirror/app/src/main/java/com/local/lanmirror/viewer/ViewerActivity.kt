@@ -35,7 +35,9 @@ import java.net.Socket
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -67,12 +69,16 @@ class ViewerActivity : AppCompatActivity() {
     private val isConnected = AtomicBoolean(false)
     private val isConnecting = AtomicBoolean(false)
     private val userRequestedDisconnect = AtomicBoolean(false)
+    private val sessionCounter = AtomicLong(0L)
 
     @Volatile
     private var clientSocket: Socket? = null
 
     @Volatile
     private var packetWriter: Protocol.PacketWriter? = null
+
+    @Volatile
+    private var pendingDisconnectReason: String? = null
 
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkThread: Thread? = null
@@ -524,9 +530,12 @@ class ViewerActivity : AppCompatActivity() {
             return
         }
 
+        val sessionId = sessionCounter.incrementAndGet()
         userRequestedDisconnect.set(false)
+        pendingDisconnectReason = null
         isConnecting.set(true)
         binding.btnConnect.isEnabled = false
+        binding.btnHotspotConnect.isEnabled = false
         showStatus(getString(R.string.viewer_connecting, hostIp))
 
         acquireWifiLock()
@@ -534,16 +543,16 @@ class ViewerActivity : AppCompatActivity() {
         sendExecutor = Executors.newSingleThreadExecutor()
 
         networkThread = Thread({
-            runClientSession(hostIp, port, pin)
+            runClientSession(sessionId, hostIp, port, pin)
         }, "LanMirror-ViewerNet").apply { start() }
     }
 
-    private fun runClientSession(hostIp: String, port: Int, pin: String) {
+    private fun runClientSession(sessionId: Long, hostIp: String, port: Int, pin: String) {
         var disconnectReason: String? = null
         var hasEverAuthenticated = false
         var reconnectAttempt = 0
 
-        while (!userRequestedDisconnect.get()) {
+        while (!userRequestedDisconnect.get() && sessionCounter.get() == sessionId) {
             var socket: Socket? = null
             try {
                 socket = Socket()
@@ -581,6 +590,9 @@ class ViewerActivity : AppCompatActivity() {
                 isConnected.set(true)
 
                 runOnUiThread {
+                    if (isDestroyed || isFinishing || sessionCounter.get() != sessionId) {
+                        return@runOnUiThread
+                    }
                     lanDiscovery.stopDiscovery()
                     binding.tvReconnectBanner.visibility = View.GONE
                     if (binding.streamContainer.visibility != View.VISIBLE) {
@@ -658,46 +670,53 @@ class ViewerActivity : AppCompatActivity() {
             }
         }
 
-        cleanupConnection(disconnectReason)
+        val finalReason = if (userRequestedDisconnect.get()) pendingDisconnectReason else disconnectReason
+        cleanupConnection(finalReason, sessionId)
     }
 
     private fun sendTouchEvent(action: Byte, normX: Float, normY: Float) {
-        val writer = packetWriter ?: return
-        val executor = sendExecutor ?: return
-        val payload = Protocol.encodeTouchEvent(action, normX, normY)
-        executor.execute {
-            try {
-                writer.writePacket(Protocol.TYPE_TOUCH_EVENT, payload)
-            } catch (_: IOException) {
-            }
-        }
+        sendPacketAsync(Protocol.TYPE_TOUCH_EVENT, Protocol.encodeTouchEvent(action, normX, normY))
     }
 
     private fun sendGlobalAction(action: Byte) {
+        sendPacketAsync(Protocol.TYPE_GLOBAL_ACTION, Protocol.encodeGlobalAction(action))
+    }
+
+    private fun sendPacketAsync(type: Byte, payload: ByteArray) {
         val writer = packetWriter ?: return
         val executor = sendExecutor ?: return
-        val payload = Protocol.encodeGlobalAction(action)
-        executor.execute {
-            try {
-                writer.writePacket(Protocol.TYPE_GLOBAL_ACTION, payload)
-            } catch (_: IOException) {
+        if (executor.isShutdown) return
+        try {
+            executor.execute {
+                try {
+                    writer.writePacket(type, payload)
+                } catch (_: IOException) {
+                }
             }
+        } catch (_: RejectedExecutionException) {
         }
     }
 
     private fun disconnect(reason: String?) {
+        val activeSession = sessionCounter.get()
+        pendingDisconnectReason = reason
         userRequestedDisconnect.set(true)
         isConnected.set(false)
         isConnecting.set(false)
+        val activeNet = networkThread
         try {
             clientSocket?.close()
         } catch (_: Exception) {
         }
-        networkThread?.interrupt()
-        cleanupConnection(reason)
+        activeNet?.interrupt()
+        if (activeNet == null || !activeNet.isAlive) {
+            cleanupConnection(reason, activeSession)
+        }
     }
 
-    private fun cleanupConnection(reason: String?) {
+    private fun cleanupConnection(reason: String?, expectedSessionId: Long) {
+        if (sessionCounter.get() != expectedSessionId) return
+
         isConnected.set(false)
         isConnecting.set(false)
         packetWriter = null
@@ -717,11 +736,12 @@ class ViewerActivity : AppCompatActivity() {
         sendExecutor = null
 
         runOnUiThread {
-            if (!isDestroyed && !isFinishing) {
+            if (!isDestroyed && !isFinishing && sessionCounter.get() == expectedSessionId) {
                 binding.tvReconnectBanner.visibility = View.GONE
                 resetZoomAndPan()
                 exitStreamingMode()
                 binding.btnConnect.isEnabled = true
+                refreshHotspotGateway()
                 if (!reason.isNullOrBlank()) {
                     showStatus(reason)
                 }

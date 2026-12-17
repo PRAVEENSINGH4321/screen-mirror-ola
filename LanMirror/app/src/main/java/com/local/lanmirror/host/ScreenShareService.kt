@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.ServiceInfo
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -25,6 +26,7 @@ import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
@@ -109,6 +111,7 @@ class ScreenShareService : Service() {
     private var currentDisplayWidth = 0
     private var currentDisplayHeight = 0
     private var currentDisplayDpi = DisplayMetrics.DENSITY_HIGH
+    private var encoderRecoveryCount = 0
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -229,17 +232,35 @@ class ScreenShareService : Service() {
         currentDisplayWidth = rawW
         currentDisplayHeight = rawH
         currentDisplayDpi = dpi
+        encoderRecoveryCount = 0
 
-        val (encW, encH) = H264Encoder.calculateScaledSize(rawW, rawH)
-        val newEncoder = createAndStartEncoder(encW, encH)
+        val newEncoder = try {
+            createEncoderWithFallback(rawW, rawH)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed starting H264Encoder", t)
+            releaseWakeAndWifiLocks()
+            applyOrientationOverlay(false)
+            try {
+                projection.unregisterCallback(projectionCallback)
+                projection.stop()
+            } catch (_: Exception) {
+            }
+            mediaProjection = null
+            _state.value = HostSessionState(
+                isRunning = false,
+                errorMessage = "Video encoder failed: ${t.message}"
+            )
+            stopSelf()
+            return
+        }
         synchronized(encoderLock) {
             encoder = newEncoder
         }
 
         virtualDisplay = projection.createVirtualDisplay(
             "LanMirrorDisplay",
-            encW,
-            encH,
+            newEncoder.width,
+            newEncoder.height,
             dpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             newEncoder.inputSurface,
@@ -268,6 +289,21 @@ class ScreenShareService : Service() {
         startTcpServer()
     }
 
+    private fun createEncoderWithFallback(rawW: Int, rawH: Int): H264Encoder {
+        val targets = intArrayOf(720, 540, 480)
+        var lastError: Throwable? = null
+        for (target in targets) {
+            val (encW, encH) = H264Encoder.calculateScaledSize(rawW, rawH, target)
+            try {
+                return createAndStartEncoder(encW, encH)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Encoder failed for ${encW}x${encH}, trying lower resolution", t)
+                lastError = t
+            }
+        }
+        throw lastError ?: IllegalStateException("Unable to configure H.264 encoder")
+    }
+
     private fun createAndStartEncoder(width: Int, height: Int): H264Encoder {
         return H264Encoder(
             width = width,
@@ -277,9 +313,40 @@ class ScreenShareService : Service() {
                 enqueueForActiveViewer(Protocol.TYPE_VIDEO_CONFIG, payload, isConfig = true)
             },
             onEncodedFrame = { frameBytes ->
+                encoderRecoveryCount = 0
                 enqueueForActiveViewer(Protocol.TYPE_VIDEO_FRAME, frameBytes, isConfig = false)
+            },
+            onEncoderError = { err ->
+                Log.w(TAG, "Scheduling encoder recovery after error", err)
+                mainHandler.post { recoverEncoderIfRunning() }
             }
         ).apply { start() }
+    }
+
+    private fun recoverEncoderIfRunning() {
+        if (!isRunning.get()) return
+        if (encoderRecoveryCount >= 3) {
+            Log.e(TAG, "Exceeded max encoder recovery attempts, stopping share")
+            _state.value = _state.value.copy(errorMessage = "Video encoder stopped by system")
+            stopSharing()
+            return
+        }
+        encoderRecoveryCount++
+        val (rawW, rawH, dpi) = readDisplayMetrics()
+        synchronized(encoderLock) {
+            if (!isRunning.get()) return
+            val oldEnc = encoder
+            try {
+                val nextEnc = createEncoderWithFallback(rawW, rawH)
+                virtualDisplay?.resize(nextEnc.width, nextEnc.height, dpi)
+                virtualDisplay?.surface = nextEnc.inputSurface
+                encoder = nextEnc
+                oldEnc?.stop()
+                Log.i(TAG, "Recovered H.264 encoder (${nextEnc.width}x${nextEnc.height})")
+            } catch (t: Throwable) {
+                Log.e(TAG, "Encoder recovery failed", t)
+            }
+        }
     }
 
     private fun handleDisplayMetricsChanged() {
@@ -297,11 +364,15 @@ class ScreenShareService : Service() {
                 return
             }
             Log.i(TAG, "Display rotated/resized -> reconfiguring encoder to ${encW}x${encH}")
-            val nextEncoder = createAndStartEncoder(encW, encH)
-            virtualDisplay?.resize(encW, encH, newDpi)
-            virtualDisplay?.surface = nextEncoder.inputSurface
-            encoder = nextEncoder
-            currentEnc?.stop()
+            try {
+                val nextEncoder = createEncoderWithFallback(newRawW, newRawH)
+                virtualDisplay?.resize(nextEncoder.width, nextEncoder.height, newDpi)
+                virtualDisplay?.surface = nextEncoder.inputSurface
+                encoder = nextEncoder
+                currentEnc?.stop()
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed reconfiguring encoder on display change", t)
+            }
         }
     }
 
@@ -367,20 +438,20 @@ class ScreenShareService : Service() {
             socket.soTimeout = 0
             writer.writePacket(Protocol.TYPE_AUTH, Protocol.encodeAuth(Protocol.AUTH_OK))
 
-            // Push cached SPS/PPS Video Config synchronously before starting frame sender
-            synchronized(encoderLock) {
+            val initialConfigPayload = synchronized(encoderLock) {
                 val enc = encoder
                 val csd = enc?.latestCsd
                 if (enc != null && csd != null) {
-                    writer.writePacket(
-                        Protocol.TYPE_VIDEO_CONFIG,
-                        Protocol.encodeVideoConfig(enc.width, enc.height, csd)
-                    )
-                    enc.requestSyncFrame()
+                    Protocol.encodeVideoConfig(enc.width, enc.height, csd)
+                } else {
+                    null
                 }
             }
 
-            replaceActiveClient(socket, writer, remoteIp)
+            replaceActiveClient(socket, writer, remoteIp, initialConfigPayload)
+            synchronized(encoderLock) {
+                encoder?.requestSyncFrame()
+            }
 
             // Listen for reverse touch / navigation control packets from Viewer
             while (isRunning.get() && !socket.isClosed) {
@@ -410,12 +481,20 @@ class ScreenShareService : Service() {
         }
     }
 
-    private fun replaceActiveClient(socket: Socket, writer: Protocol.PacketWriter, remoteIp: String) {
+    private fun replaceActiveClient(
+        socket: Socket,
+        writer: Protocol.PacketWriter,
+        remoteIp: String,
+        initialConfigPayload: ByteArray?
+    ) {
         synchronized(clientLock) {
             val previous = activeClientSocket
             activeClientSocket = socket
             activeClientWriter = writer
             sendQueue.clear()
+            if (initialConfigPayload != null) {
+                sendQueue.offer(Protocol.TYPE_VIDEO_CONFIG to initialConfigPayload)
+            }
             clientSendThread?.interrupt()
             if (previous != null && previous !== socket) {
                 try {
@@ -504,11 +583,13 @@ class ScreenShareService : Service() {
 
             val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
             val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
-            val wm = if (display != null) {
-                createDisplayContext(display).getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            val overlayContext: Context = if (display != null) {
+                createDisplayContext(display)
             } else {
-                getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-            } ?: return@post
+                this
+            }
+            val wm = overlayContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                ?: return@post
 
             val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -518,19 +599,25 @@ class ScreenShareService : Service() {
             }
 
             val params = WindowManager.LayoutParams(
-                0,
-                0,
+                1,
+                1,
                 overlayType,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
                 screenOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
             }
 
             try {
-                val view = View(this)
+                val view = View(overlayContext).apply {
+                    setBackgroundColor(Color.TRANSPARENT)
+                }
                 wm.addView(view, params)
                 orientationOverlayView = view
                 overlayWindowManager = wm
@@ -653,6 +740,10 @@ class ScreenShareService : Service() {
         } catch (_: Exception) {
         }
         serverSocket = null
+        try {
+            serverThread?.join(300)
+        } catch (_: InterruptedException) {
+        }
         serverThread = null
 
         try {
