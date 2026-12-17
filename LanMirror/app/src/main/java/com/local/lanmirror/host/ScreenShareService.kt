@@ -8,18 +8,24 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
+import android.view.View
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.local.lanmirror.R
@@ -32,8 +38,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.IOException
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class HostSessionState(
@@ -45,7 +54,8 @@ data class HostSessionState(
 )
 
 /**
- * Foreground service managing MediaProjection -> VirtualDisplay -> H264Encoder -> TCP Server (port 8888).
+ * Foreground service managing MediaProjection -> VirtualDisplay -> H264Encoder -> TCP Server (port 8888),
+ * plus an optional Orientation Manager overlay and wake/Wi-Fi locks for uninterrupted streaming.
  */
 class ScreenShareService : Service() {
 
@@ -53,12 +63,16 @@ class ScreenShareService : Service() {
         private const val TAG = "ScreenShareService"
         private const val CHANNEL_ID = "lanmirror_share_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val MAX_QUEUED_PACKETS = 45
+        private const val HEARTBEAT_INTERVAL_MS = 3_000L
 
         const val ACTION_START = "com.local.lanmirror.action.START_SHARE"
         const val ACTION_STOP = "com.local.lanmirror.action.STOP_SHARE"
+        const val ACTION_SET_ORIENTATION = "com.local.lanmirror.action.SET_ORIENTATION"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
         const val EXTRA_PIN = "extra_pin"
+        const val EXTRA_FORCE_LANDSCAPE = "extra_force_landscape"
 
         private val _state = MutableStateFlow(HostSessionState())
         val state: StateFlow<HostSessionState> = _state.asStateFlow()
@@ -73,14 +87,23 @@ class ScreenShareService : Service() {
     private var encoder: H264Encoder? = null
     private var lanDiscovery: LanDiscovery? = null
 
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var orientationOverlayView: View? = null
+    private var overlayWindowManager: WindowManager? = null
+
     private var serverSocket: ServerSocket? = null
     private var serverThread: Thread? = null
 
     private val clientLock = Any()
+
     @Volatile
     private var activeClientSocket: Socket? = null
+
     @Volatile
     private var activeClientWriter: Protocol.PacketWriter? = null
+    private var clientSendThread: Thread? = null
+    private val sendQueue = LinkedBlockingQueue<Pair<Byte, ByteArray>>(MAX_QUEUED_PACKETS)
 
     private var sessionPin: String = "0000"
     private var currentDisplayWidth = 0
@@ -113,6 +136,14 @@ class ScreenShareService : Service() {
                 return START_NOT_STICKY
             }
 
+            ACTION_SET_ORIENTATION -> {
+                if (isRunning.get()) {
+                    val forceLandscape = intent.getBooleanExtra(EXTRA_FORCE_LANDSCAPE, false)
+                    applyOrientationOverlay(forceLandscape)
+                }
+                return START_NOT_STICKY
+            }
+
             ACTION_START -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -122,6 +153,7 @@ class ScreenShareService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
                 val pin = intent.getStringExtra(EXTRA_PIN) ?: "0000"
+                val forceLandscape = intent.getBooleanExtra(EXTRA_FORCE_LANDSCAPE, false)
 
                 if (resultCode != Activity.RESULT_OK || resultData == null) {
                     Log.e(TAG, "Invalid MediaProjection result")
@@ -129,13 +161,18 @@ class ScreenShareService : Service() {
                     return START_NOT_STICKY
                 }
 
-                startSharing(resultCode, resultData, pin)
+                startSharing(resultCode, resultData, pin, forceLandscape)
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startSharing(resultCode: Int, resultData: Intent, pin: String) {
+    private fun startSharing(
+        resultCode: Int,
+        resultData: Intent,
+        pin: String,
+        forceLandscape: Boolean
+    ) {
         if (isRunning.get()) {
             stopSharingInternal()
         }
@@ -156,11 +193,16 @@ class ScreenShareService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
+        acquireWakeAndWifiLocks()
+        applyOrientationOverlay(forceLandscape)
+
         val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = try {
             projectionManager.getMediaProjection(resultCode, resultData)
         } catch (e: Exception) {
             Log.e(TAG, "getMediaProjection failed", e)
+            releaseWakeAndWifiLocks()
+            applyOrientationOverlay(false)
             _state.value = HostSessionState(
                 isRunning = false,
                 errorMessage = "Screen capture permission failed: ${e.message}"
@@ -170,6 +212,8 @@ class ScreenShareService : Service() {
         }
 
         if (projection == null) {
+            releaseWakeAndWifiLocks()
+            applyOrientationOverlay(false)
             _state.value = HostSessionState(
                 isRunning = false,
                 errorMessage = "MediaProjection returned null"
@@ -230,10 +274,10 @@ class ScreenShareService : Service() {
             height = height,
             onCodecConfig = { w, h, csd ->
                 val payload = Protocol.encodeVideoConfig(w, h, csd)
-                sendToActiveViewer(Protocol.TYPE_VIDEO_CONFIG, payload)
+                enqueueForActiveViewer(Protocol.TYPE_VIDEO_CONFIG, payload, isConfig = true)
             },
             onEncodedFrame = { frameBytes ->
-                sendToActiveViewer(Protocol.TYPE_VIDEO_FRAME, frameBytes)
+                enqueueForActiveViewer(Protocol.TYPE_VIDEO_FRAME, frameBytes, isConfig = false)
             }
         ).apply { start() }
     }
@@ -253,11 +297,11 @@ class ScreenShareService : Service() {
                 return
             }
             Log.i(TAG, "Display rotated/resized -> reconfiguring encoder to ${encW}x${encH}")
-            currentEnc?.stop()
             val nextEncoder = createAndStartEncoder(encW, encH)
-            encoder = nextEncoder
             virtualDisplay?.resize(encW, encH, newDpi)
             virtualDisplay?.surface = nextEncoder.inputSurface
+            encoder = nextEncoder
+            currentEnc?.stop()
         }
     }
 
@@ -266,7 +310,7 @@ class ScreenShareService : Service() {
             try {
                 val ss = ServerSocket().apply {
                     reuseAddress = true
-                    bind(java.net.InetSocketAddress(Protocol.DEFAULT_PORT))
+                    bind(InetSocketAddress(Protocol.DEFAULT_PORT))
                 }
                 serverSocket = ss
                 Log.i(TAG, "TCP Server listening on port ${Protocol.DEFAULT_PORT}")
@@ -298,6 +342,7 @@ class ScreenShareService : Service() {
         Log.i(TAG, "Incoming connection from $remoteIp")
         try {
             socket.tcpNoDelay = true
+            socket.keepAlive = true
             socket.soTimeout = 10_000 // 10s timeout for PIN handshake
 
             val reader = Protocol.PacketReader(BufferedInputStream(socket.getInputStream()))
@@ -322,7 +367,7 @@ class ScreenShareService : Service() {
             socket.soTimeout = 0
             writer.writePacket(Protocol.TYPE_AUTH, Protocol.encodeAuth(Protocol.AUTH_OK))
 
-            // Immediately push cached SPS/PPS Video Config before exposing writer to frame thread
+            // Push cached SPS/PPS Video Config synchronously before starting frame sender
             synchronized(encoderLock) {
                 val enc = encoder
                 val csd = enc?.latestCsd
@@ -370,14 +415,40 @@ class ScreenShareService : Service() {
             val previous = activeClientSocket
             activeClientSocket = socket
             activeClientWriter = writer
+            sendQueue.clear()
+            clientSendThread?.interrupt()
             if (previous != null && previous !== socket) {
                 try {
                     previous.close()
                 } catch (_: Exception) {
                 }
             }
+            clientSendThread = Thread({
+                runSenderLoop(socket, writer)
+            }, "LanMirror-HostSend").apply { start() }
         }
         _state.value = _state.value.copy(connectedViewerIp = remoteIp)
+    }
+
+    private fun runSenderLoop(socket: Socket, writer: Protocol.PacketWriter) {
+        try {
+            while (isRunning.get() && activeClientSocket === socket && !socket.isClosed) {
+                val item = sendQueue.poll(HEARTBEAT_INTERVAL_MS, TimeUnit.MILLISECONDS)
+                if (item == null) {
+                    writer.writePacket(Protocol.TYPE_PING, ByteArray(0))
+                } else {
+                    writer.writePacket(item.first, item.second)
+                }
+            }
+        } catch (_: InterruptedException) {
+        } catch (e: IOException) {
+            Log.w(TAG, "Sender write error, closing viewer socket", e)
+            clearActiveClientIfMatches(socket)
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun clearActiveClientIfMatches(socket: Socket) {
@@ -386,6 +457,9 @@ class ScreenShareService : Service() {
             if (activeClientSocket === socket) {
                 activeClientSocket = null
                 activeClientWriter = null
+                sendQueue.clear()
+                clientSendThread?.interrupt()
+                clientSendThread = null
                 cleared = true
             }
         }
@@ -394,19 +468,124 @@ class ScreenShareService : Service() {
         }
     }
 
-    private fun sendToActiveViewer(type: Byte, payload: ByteArray) {
-        val writer = activeClientWriter ?: return
-        val socket = activeClientSocket ?: return
-        try {
-            writer.writePacket(type, payload)
-        } catch (e: IOException) {
-            Log.w(TAG, "Failed writing packet type=$type to viewer, closing socket", e)
-            clearActiveClientIfMatches(socket)
+    private fun enqueueForActiveViewer(type: Byte, payload: ByteArray, isConfig: Boolean) {
+        if (activeClientWriter == null) return
+        if (isConfig) {
+            sendQueue.clear()
+            sendQueue.offer(type to payload)
+            return
+        }
+        if (!sendQueue.offer(type to payload)) {
+            // Drop stale queued frames on temporary Wi-Fi stall so latency stays low
+            sendQueue.clear()
+            sendQueue.offer(type to payload)
+            encoder?.requestSyncFrame()
+        }
+    }
+
+    private fun applyOrientationOverlay(forceLandscape: Boolean) {
+        mainHandler.post {
+            if (!forceLandscape || !Settings.canDrawOverlays(this)) {
+                val existing = orientationOverlayView
+                val existingWm = overlayWindowManager
+                    ?: (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+                if (existing != null && existingWm != null) {
+                    try {
+                        existingWm.removeViewImmediate(existing)
+                    } catch (_: Throwable) {
+                    }
+                }
+                orientationOverlayView = null
+                overlayWindowManager = null
+                return@post
+            }
+
+            if (orientationOverlayView != null) return@post
+
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val wm = if (display != null) {
+                createDisplayContext(display).getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            } else {
+                getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            } ?: return@post
+
+            val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+
+            val params = WindowManager.LayoutParams(
+                0,
+                0,
+                overlayType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                screenOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            }
+
             try {
-                socket.close()
-            } catch (_: Exception) {
+                val view = View(this)
+                wm.addView(view, params)
+                orientationOverlayView = view
+                overlayWindowManager = wm
+                Log.i(TAG, "Applied Host Orientation Manager (Landscape)")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed adding orientation overlay", t)
             }
         }
+    }
+
+    private fun acquireWakeAndWifiLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LanMirror::HostWakeLock")
+                    ?.apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed acquiring wakeLock", t)
+        }
+
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "LanMirror::HostWifiLock")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed acquiring wifiLock", t)
+        }
+    }
+
+    private fun releaseWakeAndWifiLocks() {
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {
+        }
+        wakeLock = null
+
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {
+        }
+        wifiLock = null
     }
 
     private fun readDisplayMetrics(): Triple<Int, Int, Int> {
@@ -441,9 +620,12 @@ class ScreenShareService : Service() {
 
     private fun stopSharingInternal() {
         if (!isRunning.get() && mediaProjection == null && serverSocket == null) {
+            applyOrientationOverlay(false)
+            releaseWakeAndWifiLocks()
             return
         }
         isRunning.set(false)
+        applyOrientationOverlay(false)
 
         try {
             val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
@@ -461,6 +643,9 @@ class ScreenShareService : Service() {
             }
             activeClientSocket = null
             activeClientWriter = null
+            sendQueue.clear()
+            clientSendThread?.interrupt()
+            clientSendThread = null
         }
 
         try {
@@ -488,6 +673,7 @@ class ScreenShareService : Service() {
         }
         mediaProjection = null
         InputBridgeProvider.releaseClient()
+        releaseWakeAndWifiLocks()
 
         _state.value = HostSessionState(isRunning = false)
     }

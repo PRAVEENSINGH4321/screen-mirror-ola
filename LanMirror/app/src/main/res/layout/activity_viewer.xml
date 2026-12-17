@@ -82,16 +82,6 @@
                     android:textColorHint="@color/text_secondary"
                     android:textSize="18sp" />
 
-                <CheckBox
-                    android:id="@+id/cbHorizontalView"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:buttonTint="@color/accent_viewer"
-                    android:text="@string/viewer_horizontal_mode"
-                    android:textColor="@color/text_primary"
-                    android:textSize="14sp" />
-
                 <Button
                     android:id="@+id/btnHotspotConnect"
                     android:layout_width="match_parent"
@@ -206,6 +196,23 @@
             android:layout_height="match_parent"
             android:background="@android:color/transparent" />
 
+        <TextView
+            android:id="@+id/tvReconnectBanner"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|center_horizontal"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_toolbar"
+            android:paddingStart="16dp"
+            android:paddingTop="8dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="8dp"
+            android:text="@string/viewer_reconnecting"
+            android:textColor="@color/accent_warning"
+            android:textSize="13sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
         <LinearLayout
             android:id="@+id/floatingToolbar"
             android:layout_width="wrap_content"
@@ -286,20 +293,6 @@
                         android:textSize="12sp" />
 
                     <Button
-                        android:id="@+id/btnRotateVideo"
-                        android:layout_width="wrap_content"
-                        android:layout_height="36dp"
-                        android:layout_marginEnd="4dp"
-                        android:background="@drawable/bg_input"
-                        android:minWidth="0dp"
-                        android:paddingStart="9dp"
-                        android:paddingEnd="9dp"
-                        android:text="@string/toolbar_rotate"
-                        android:textAllCaps="false"
-                        android:textColor="@color/text_primary"
-                        android:textSize="12sp" />
-
-                    <Button
                         android:id="@+id/btnPanMode"
                         android:layout_width="wrap_content"
                         android:layout_height="36dp"
@@ -309,20 +302,6 @@
                         android:paddingStart="9dp"
                         android:paddingEnd="9dp"
                         android:text="@string/toolbar_pan"
-                        android:textAllCaps="false"
-                        android:textColor="@color/text_primary"
-                        android:textSize="12sp" />
-
-                    <Button
-                        android:id="@+id/btnToggleHorizontal"
-                        android:layout_width="wrap_content"
-                        android:layout_height="36dp"
-                        android:layout_marginEnd="4dp"
-                        android:background="@drawable/bg_input"
-                        android:minWidth="0dp"
-                        android:paddingStart="9dp"
-                        android:paddingEnd="9dp"
-                        android:text="@string/toolbar_horizontal"
                         android:textAllCaps="false"
                         android:textColor="@color/text_primary"
                         android:textSize="12sp" />

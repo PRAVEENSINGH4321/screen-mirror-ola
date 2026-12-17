@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -34,6 +35,7 @@ class HostActivity : AppCompatActivity() {
         private const val PREFS_NAME = "lanmirror_prefs"
         private const val KEY_USE_FIXED_PIN = "host_use_fixed_pin"
         private const val KEY_FIXED_PIN = "host_fixed_pin"
+        private const val KEY_FORCE_LANDSCAPE = "host_force_landscape"
         private const val DEFAULT_FIXED_PIN = "1234"
     }
 
@@ -41,6 +43,7 @@ class HostActivity : AppCompatActivity() {
     private var useFixedPin = true
     private var fixedPin = DEFAULT_FIXED_PIN
     private var activeSessionPin = DEFAULT_FIXED_PIN
+    private var forceLandscape = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -57,6 +60,7 @@ class HostActivity : AppCompatActivity() {
                 putExtra(ScreenShareService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(ScreenShareService.EXTRA_RESULT_DATA, result.data)
                 putExtra(ScreenShareService.EXTRA_PIN, activeSessionPin)
+                putExtra(ScreenShareService.EXTRA_FORCE_LANDSCAPE, forceLandscape)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
         } else {
@@ -69,8 +73,9 @@ class HostActivity : AppCompatActivity() {
         binding = ActivityHostBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        loadPinPreferences()
+        loadPreferences()
         setupPinControls()
+        setupOrientationControls()
 
         binding.btnBack.setOnClickListener { finish() }
 
@@ -118,18 +123,72 @@ class HostActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshOverlayPermissionButton()
         refreshTouchStatus()
         refreshBatteryStatus()
         renderSessionState(ScreenShareService.state.value)
+        if (forceLandscape && ScreenShareService.state.value.isRunning && Settings.canDrawOverlays(this)) {
+            sendLiveOrientationUpdate(true)
+        }
     }
 
-    private fun loadPinPreferences() {
+    private fun loadPreferences() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         useFixedPin = prefs.getBoolean(KEY_USE_FIXED_PIN, true)
         fixedPin = prefs.getString(KEY_FIXED_PIN, DEFAULT_FIXED_PIN)
             ?.takeIf { it.length == 4 && it.all(Char::isDigit) }
             ?: DEFAULT_FIXED_PIN
         activeSessionPin = if (useFixedPin) fixedPin else generatePin()
+        forceLandscape = prefs.getBoolean(KEY_FORCE_LANDSCAPE, false)
+    }
+
+    private fun setupOrientationControls() {
+        binding.cbForceLandscape.isChecked = forceLandscape
+        refreshOverlayPermissionButton()
+
+        binding.cbForceLandscape.setOnCheckedChangeListener { _, isChecked ->
+            forceLandscape = isChecked
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_FORCE_LANDSCAPE, forceLandscape)
+                .apply()
+
+            refreshOverlayPermissionButton()
+            if (isChecked && !Settings.canDrawOverlays(this)) {
+                openOverlayPermissionSettings()
+            } else if (ScreenShareService.state.value.isRunning) {
+                sendLiveOrientationUpdate(isChecked)
+            }
+        }
+
+        binding.btnOverlayPermission.setOnClickListener {
+            openOverlayPermissionSettings()
+        }
+    }
+
+    private fun openOverlayPermissionSettings() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        } catch (_: Exception) {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+        }
+    }
+
+    private fun refreshOverlayPermissionButton() {
+        val needsPermission = forceLandscape && !Settings.canDrawOverlays(this)
+        binding.btnOverlayPermission.visibility = if (needsPermission) View.VISIBLE else View.GONE
+    }
+
+    private fun sendLiveOrientationUpdate(landscape: Boolean) {
+        val intent = Intent(this, ScreenShareService::class.java).apply {
+            action = ScreenShareService.ACTION_SET_ORIENTATION
+            putExtra(ScreenShareService.EXTRA_FORCE_LANDSCAPE, landscape)
+        }
+        startService(intent)
     }
 
     private fun setupPinControls() {

@@ -2,8 +2,9 @@ package com.local.lanmirror.viewer
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.pm.ActivityInfo
 import android.graphics.SurfaceTexture
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -42,11 +43,12 @@ class ViewerActivity : AppCompatActivity() {
 
     companion object {
         private const val PREFS_NAME = "lanmirror_prefs"
-        private const val KEY_HORIZONTAL_VIEW = "horizontal_view"
-        private const val KEY_VIDEO_ROTATION = "video_rotation_deg"
         private const val KEY_LAST_PIN = "viewer_last_pin"
         private const val MIN_ZOOM = 1.0f
         private const val MAX_ZOOM = 4.0f
+        private const val SOCKET_READ_TIMEOUT_MS = 12_000
+        private const val MAX_RECONNECT_ATTEMPTS = 20
+        private const val RECONNECT_DELAY_MS = 1_500L
     }
 
     private lateinit var binding: ActivityViewerBinding
@@ -57,28 +59,30 @@ class ViewerActivity : AppCompatActivity() {
 
     @Volatile
     private var currentSurface: Surface? = null
+
     @Volatile
     private var pendingConfig: Protocol.VideoConfig? = null
 
     private var hotspotGatewayIp: String? = null
     private val isConnected = AtomicBoolean(false)
     private val isConnecting = AtomicBoolean(false)
+    private val userRequestedDisconnect = AtomicBoolean(false)
 
     @Volatile
     private var clientSocket: Socket? = null
+
     @Volatile
     private var packetWriter: Protocol.PacketWriter? = null
 
+    private var wifiLock: WifiManager.WifiLock? = null
     private var networkThread: Thread? = null
     private var sendExecutor: ExecutorService? = null
 
-    // Zoom, pan & orientation state
+    // Zoom & pan state
     private var zoomScale = MIN_ZOOM
     private var panX = 0f
     private var panY = 0f
     private var panModeEnabled = false
-    private var horizontalViewEnabled = false
-    private var videoRotationDegrees = 0
 
     // Touch tracking state
     private lateinit var scaleDetector: ScaleGestureDetector
@@ -101,10 +105,6 @@ class ViewerActivity : AppCompatActivity() {
         lanDiscovery = LanDiscovery(this)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        horizontalViewEnabled = prefs.getBoolean(KEY_HORIZONTAL_VIEW, false)
-        videoRotationDegrees = prefs.getInt(KEY_VIDEO_ROTATION, 0)
-        applyHorizontalOrientation()
-        binding.textureView.setVideoRotation(videoRotationDegrees)
         prefs.getString(KEY_LAST_PIN, null)?.let { savedPin ->
             if (savedPin.length == 4) {
                 binding.etPin.setText(savedPin)
@@ -128,7 +128,7 @@ class ViewerActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshHotspotGateway()
-        if (!isConnected.get()) {
+        if (!isConnected.get() && !isConnecting.get()) {
             startHostDiscovery()
         }
     }
@@ -146,11 +146,6 @@ class ViewerActivity : AppCompatActivity() {
 
     private fun setupPreConnectUi() {
         binding.btnBack.setOnClickListener { finish() }
-
-        binding.cbHorizontalView.isChecked = horizontalViewEnabled
-        binding.cbHorizontalView.setOnCheckedChangeListener { _, isChecked ->
-            setHorizontalViewEnabled(isChecked)
-        }
 
         binding.btnRefreshNetwork.setOnClickListener {
             refreshHotspotGateway()
@@ -239,7 +234,6 @@ class ViewerActivity : AppCompatActivity() {
             val pointerCount = event.pointerCount
             val action = event.actionMasked
 
-            // Multi-touch (pinch-to-zoom + 2-finger pan)
             if (pointerCount >= 2) {
                 if (activeRemoteTouch) {
                     val (nx, ny) = mapScreenToNormalized(event.x, event.y)
@@ -280,7 +274,6 @@ class ViewerActivity : AppCompatActivity() {
                 return@setOnTouchListener true
             }
 
-            // Optional 1-finger Pan mode when zoomed in
             if (panModeEnabled) {
                 when (action) {
                     MotionEvent.ACTION_DOWN -> {
@@ -299,7 +292,6 @@ class ViewerActivity : AppCompatActivity() {
                 return@setOnTouchListener true
             }
 
-            // Single-finger remote touch (inverse-mapped through zoom & pan)
             val (normX, normY) = mapScreenToNormalized(event.x, event.y)
             when (action) {
                 MotionEvent.ACTION_DOWN -> {
@@ -351,15 +343,9 @@ class ViewerActivity : AppCompatActivity() {
         binding.btnFillWidth.setOnClickListener {
             toggleFillWidth()
         }
-        binding.btnRotateVideo.setOnClickListener {
-            cycleVideoRotation()
-        }
         binding.btnPanMode.setOnClickListener {
             panModeEnabled = !panModeEnabled
             updateToolbarModeButtons()
-        }
-        binding.btnToggleHorizontal.setOnClickListener {
-            setHorizontalViewEnabled(!horizontalViewEnabled)
         }
 
         binding.btnNavBack.setOnClickListener { sendGlobalAction(Protocol.NAV_BACK) }
@@ -421,27 +407,6 @@ class ViewerActivity : AppCompatActivity() {
         updateToolbarModeButtons()
     }
 
-    private fun mapScreenToNormalized(screenX: Float, screenY: Float): Pair<Float, Float> {
-        val cw = binding.streamContainer.width.toFloat()
-        val ch = binding.streamContainer.height.toFloat()
-        val vw = binding.textureView.width.toFloat()
-        val vh = binding.textureView.height.toFloat()
-        if (cw <= 0f || ch <= 0f || vw <= 0f || vh <= 0f) {
-            return 0.5f to 0.5f
-        }
-
-        val viewX = (screenX - cw / 2f - panX) / zoomScale + vw / 2f
-        val viewY = (screenY - ch / 2f - panY) / zoomScale + vh / 2f
-        val u = (viewX / vw).coerceIn(0f, 1f)
-        val v = (viewY / vh).coerceIn(0f, 1f)
-        return when (videoRotationDegrees) {
-            90 -> v to (1f - u)
-            180 -> (1f - u) to (1f - v)
-            270 -> (1f - v) to u
-            else -> u to v
-        }
-    }
-
     private fun toggleFillWidth() {
         val cw = binding.streamContainer.width.toFloat()
         val vw = binding.textureView.width.toFloat()
@@ -459,54 +424,26 @@ class ViewerActivity : AppCompatActivity() {
         }
     }
 
-    private fun cycleVideoRotation() {
-        videoRotationDegrees = (videoRotationDegrees + 90) % 360
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putInt(KEY_VIDEO_ROTATION, videoRotationDegrees)
-            .apply()
-        binding.textureView.setVideoRotation(videoRotationDegrees)
-        resetZoomAndPan()
-        binding.textureView.post { applyZoomAndPan() }
-        updateToolbarModeButtons()
-    }
-
-    private fun setHorizontalViewEnabled(enabled: Boolean) {
-        horizontalViewEnabled = enabled
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_HORIZONTAL_VIEW, enabled)
-            .apply()
-        if (binding.cbHorizontalView.isChecked != enabled) {
-            binding.cbHorizontalView.isChecked = enabled
+    private fun mapScreenToNormalized(screenX: Float, screenY: Float): Pair<Float, Float> {
+        val cw = binding.streamContainer.width.toFloat()
+        val ch = binding.streamContainer.height.toFloat()
+        val vw = binding.textureView.width.toFloat()
+        val vh = binding.textureView.height.toFloat()
+        if (cw <= 0f || ch <= 0f || vw <= 0f || vh <= 0f) {
+            return 0.5f to 0.5f
         }
-        applyHorizontalOrientation()
-        updateToolbarModeButtons()
-    }
 
-    private fun applyHorizontalOrientation() {
-        requestedOrientation = if (horizontalViewEnabled) {
-            ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
+        val viewX = (screenX - cw / 2f - panX) / zoomScale + vw / 2f
+        val viewY = (screenY - ch / 2f - panY) / zoomScale + vh / 2f
+        val normX = (viewX / vw).coerceIn(0f, 1f)
+        val normY = (viewY / vh).coerceIn(0f, 1f)
+        return normX to normY
     }
 
     private fun updateToolbarModeButtons() {
         binding.btnPanMode.setBackgroundResource(
             if (panModeEnabled) R.drawable.bg_btn_viewer else R.drawable.bg_input
         )
-        binding.btnToggleHorizontal.setBackgroundResource(
-            if (horizontalViewEnabled) R.drawable.bg_btn_viewer else R.drawable.bg_input
-        )
-        binding.btnRotateVideo.setBackgroundResource(
-            if (videoRotationDegrees != 0) R.drawable.bg_btn_viewer else R.drawable.bg_input
-        )
-        binding.btnRotateVideo.text = if (videoRotationDegrees == 0) {
-            getString(R.string.toolbar_rotate)
-        } else {
-            "${videoRotationDegrees}°"
-        }
     }
 
     private fun refreshHotspotGateway() {
@@ -587,10 +524,12 @@ class ViewerActivity : AppCompatActivity() {
             return
         }
 
+        userRequestedDisconnect.set(false)
         isConnecting.set(true)
         binding.btnConnect.isEnabled = false
         showStatus(getString(R.string.viewer_connecting, hostIp))
 
+        acquireWifiLock()
         sendExecutor?.shutdownNow()
         sendExecutor = Executors.newSingleThreadExecutor()
 
@@ -601,81 +540,125 @@ class ViewerActivity : AppCompatActivity() {
 
     private fun runClientSession(hostIp: String, port: Int, pin: String) {
         var disconnectReason: String? = null
-        try {
-            val socket = Socket()
-            clientSocket = socket
-            socket.tcpNoDelay = true
-            socket.connect(InetSocketAddress(hostIp, port), 5_000)
+        var hasEverAuthenticated = false
+        var reconnectAttempt = 0
 
-            val reader = Protocol.PacketReader(BufferedInputStream(socket.getInputStream()))
-            val writer = Protocol.PacketWriter(BufferedOutputStream(socket.getOutputStream()))
-            packetWriter = writer
+        while (!userRequestedDisconnect.get()) {
+            var socket: Socket? = null
+            try {
+                socket = Socket()
+                clientSocket = socket
+                socket.tcpNoDelay = true
+                socket.keepAlive = true
+                socket.connect(InetSocketAddress(hostIp, port), 5_000)
+                socket.soTimeout = SOCKET_READ_TIMEOUT_MS
 
-            // Step 1: Send 4-digit PIN auth packet
-            writer.writePacket(Protocol.TYPE_AUTH, Protocol.encodeAuth(pin))
+                val reader = Protocol.PacketReader(BufferedInputStream(socket.getInputStream()))
+                val writer = Protocol.PacketWriter(BufferedOutputStream(socket.getOutputStream()))
+                packetWriter = writer
 
-            val authResp = reader.readPacket()
-            if (authResp.type != Protocol.TYPE_AUTH ||
-                Protocol.decodeAuth(authResp.payload) != Protocol.AUTH_OK
-            ) {
-                disconnectReason = getString(R.string.viewer_err_auth)
-                return
-            }
+                // Step 1: Send 4-digit PIN auth packet
+                writer.writePacket(Protocol.TYPE_AUTH, Protocol.encodeAuth(pin))
 
-            // Auth passed -> save PIN and enter full-screen mirroring
-            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_LAST_PIN, pin)
-                .apply()
-            isConnecting.set(false)
-            isConnected.set(true)
-            runOnUiThread {
-                lanDiscovery.stopDiscovery()
-                enterStreamingMode()
-            }
+                val authResp = reader.readPacket()
+                if (authResp.type != Protocol.TYPE_AUTH ||
+                    Protocol.decodeAuth(authResp.payload) != Protocol.AUTH_OK
+                ) {
+                    disconnectReason = getString(R.string.viewer_err_auth)
+                    break
+                }
 
-            // Step 2: Receive video config & frames
-            while (isConnected.get() && !socket.isClosed) {
-                val packet = reader.readPacket()
-                when (packet.type) {
-                    Protocol.TYPE_VIDEO_CONFIG -> {
-                        val cfg = Protocol.decodeVideoConfig(packet.payload)
-                        val surfaceToUse: Surface?
-                        synchronized(decoderConfigLock) {
-                            pendingConfig = cfg
-                            surfaceToUse = currentSurface
-                        }
-                        runOnUiThread {
-                            binding.textureView.setAspectRatio(cfg.width, cfg.height)
-                            binding.textureView.post { applyZoomAndPan() }
-                        }
-                        if (surfaceToUse != null && surfaceToUse.isValid) {
-                            decoder.configure(cfg.width, cfg.height, cfg.csd, surfaceToUse)
-                        }
-                    }
+                // Auth passed -> save PIN & enter/stay in streaming mode
+                if (!hasEverAuthenticated) {
+                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(KEY_LAST_PIN, pin)
+                        .apply()
+                }
+                hasEverAuthenticated = true
+                reconnectAttempt = 0
+                isConnecting.set(false)
+                isConnected.set(true)
 
-                    Protocol.TYPE_VIDEO_FRAME -> {
-                        decoder.decodeFrame(packet.payload)
+                runOnUiThread {
+                    lanDiscovery.stopDiscovery()
+                    binding.tvReconnectBanner.visibility = View.GONE
+                    if (binding.streamContainer.visibility != View.VISIBLE) {
+                        enterStreamingMode()
                     }
                 }
+
+                // Step 2: Receive video config, frames, & heartbeats
+                while (!userRequestedDisconnect.get() && !socket.isClosed) {
+                    val packet = reader.readPacket()
+                    when (packet.type) {
+                        Protocol.TYPE_VIDEO_CONFIG -> {
+                            val cfg = Protocol.decodeVideoConfig(packet.payload)
+                            val surfaceToUse: Surface?
+                            synchronized(decoderConfigLock) {
+                                pendingConfig = cfg
+                                surfaceToUse = currentSurface
+                            }
+                            runOnUiThread {
+                                binding.textureView.setAspectRatio(cfg.width, cfg.height)
+                                binding.textureView.post { applyZoomAndPan() }
+                            }
+                            if (surfaceToUse != null && surfaceToUse.isValid) {
+                                decoder.configure(cfg.width, cfg.height, cfg.csd, surfaceToUse)
+                            }
+                        }
+
+                        Protocol.TYPE_VIDEO_FRAME -> {
+                            decoder.decodeFrame(packet.payload)
+                        }
+
+                        Protocol.TYPE_PING -> Unit
+                    }
+                }
+                break
+            } catch (e: IOException) {
+                packetWriter = null
+                try {
+                    socket?.close()
+                } catch (_: Exception) {
+                }
+                clientSocket = null
+
+                if (userRequestedDisconnect.get()) break
+
+                if (hasEverAuthenticated && reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
+                    reconnectAttempt++
+                    isConnected.set(false)
+                    isConnecting.set(true)
+                    runOnUiThread {
+                        if (!isDestroyed && !isFinishing) {
+                            binding.tvReconnectBanner.visibility = View.VISIBLE
+                        }
+                    }
+                    try {
+                        Thread.sleep(RECONNECT_DELAY_MS)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                } else {
+                    disconnectReason = getString(
+                        R.string.viewer_err_disconnected,
+                        e.message ?: "Connection lost"
+                    )
+                    break
+                }
+            } catch (e: Exception) {
+                if (!userRequestedDisconnect.get()) {
+                    disconnectReason = getString(
+                        R.string.viewer_err_disconnected,
+                        e.message ?: "Stream error"
+                    )
+                }
+                break
             }
-        } catch (e: IOException) {
-            if (isConnected.get() || isConnecting.get()) {
-                disconnectReason = getString(
-                    R.string.viewer_err_disconnected,
-                    e.message ?: "Connection lost"
-                )
-            }
-        } catch (e: Exception) {
-            if (isConnected.get() || isConnecting.get()) {
-                disconnectReason = getString(
-                    R.string.viewer_err_disconnected,
-                    e.message ?: "Stream error"
-                )
-            }
-        } finally {
-            cleanupConnection(disconnectReason)
         }
+
+        cleanupConnection(disconnectReason)
     }
 
     private fun sendTouchEvent(action: Byte, normX: Float, normY: Float) {
@@ -703,12 +686,14 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private fun disconnect(reason: String?) {
+        userRequestedDisconnect.set(true)
         isConnected.set(false)
         isConnecting.set(false)
         try {
             clientSocket?.close()
         } catch (_: Exception) {
         }
+        networkThread?.interrupt()
         cleanupConnection(reason)
     }
 
@@ -720,6 +705,7 @@ class ViewerActivity : AppCompatActivity() {
             pendingConfig = null
         }
         decoder.stop()
+        releaseWifiLock()
 
         try {
             clientSocket?.close()
@@ -732,6 +718,7 @@ class ViewerActivity : AppCompatActivity() {
 
         runOnUiThread {
             if (!isDestroyed && !isFinishing) {
+                binding.tvReconnectBanner.visibility = View.GONE
                 resetZoomAndPan()
                 exitStreamingMode()
                 binding.btnConnect.isEnabled = true
@@ -740,6 +727,35 @@ class ViewerActivity : AppCompatActivity() {
                 }
                 startHostDiscovery()
             }
+        }
+    }
+
+    private fun acquireWifiLock() {
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "LanMirrorViewerWifiLock")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            wifiLock?.let {
+                if (it.isHeld) it.release()
+            }
+            wifiLock = null
+        } catch (_: Exception) {
         }
     }
 

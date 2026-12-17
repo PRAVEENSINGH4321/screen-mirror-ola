@@ -24,6 +24,7 @@ object Protocol {
     const val TYPE_VIDEO_FRAME: Byte = 0x03
     const val TYPE_TOUCH_EVENT: Byte = 0x04
     const val TYPE_GLOBAL_ACTION: Byte = 0x05
+    const val TYPE_PING: Byte = 0x06
 
     const val TOUCH_DOWN: Byte = 0
     const val TOUCH_MOVE: Byte = 1
