@@ -4,7 +4,13 @@ A lightweight (~1.2 MB), 100% offline Android screen-mirroring & remote-touch ap
 
 ---
 
-## Features
+## Screenshots
+<img width="1080" height="2400" alt="Screenshot_2026-12-18-15-20-00-481_com local lanmirror" src="https://github.com/user-attachments/assets/78936e47-6ef7-4287-9272-e6491fd25f42" />
+<img width="1080" height="2400" alt="Screenshot_2026-12-18-15-20-49-495_com local lanmirror" src="https://github.com/user-attachments/assets/b7ec1521-380a-441a-91c8-140e4d8d319a" />
+<img width="1080" height="2400" alt="Screenshot_2026-12-18-15-15-41-998_com local lanmirror" src="https://github.com/user-attachments/assets/18dd99cd-6fea-4959-8270-cf1ca9cd4b5e" />
+<img width="1080" height="2400" alt="Screenshot_2026-12-18-15-15-36-364_com local lanmirror" src="https://github.com/user-attachments/assets/340ec73f-8210-456e-ab6c-a1ba0839898d" />
+
+##Features
 
 - **Single Unified APK:** Install the same APK on both your phone (**Host**) and scooter dashboard/tablet (**Viewer**).
 - **100% Offline & Direct LAN:** Streams directly over TCP port `8888` using your phone's Personal Wi-Fi Hotspot.
