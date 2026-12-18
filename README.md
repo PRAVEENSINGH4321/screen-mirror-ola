@@ -1,6 +1,6 @@
-# LanMirror (Offline Screen Mirror for Ola S1 Air & Android)
+# LanMirror (Offline Screen Mirror for Ola S1 & Android)
 
-A lightweight (~1.2 MB), 100% offline Android screen-mirroring & remote-touch app built in Kotlin. Designed to mirror a smartphone screen to an **Ola S1 Air (MoveOS / Android dashboard)** or any secondary Android device over a **Personal Wi-Fi Hotspot**—with **zero internet, zero cloud servers, and zero third-party SDKs**.
+A lightweight (~1.2 MB), 100% offline Android screen-mirroring & remote-touch app built in Kotlin. Designed to mirror a smartphone screen to an **Ola S1 (MoveOS / Android dashboard)** or any secondary Android device over a **Personal Wi-Fi Hotspot**—with **zero internet, zero cloud servers, and zero third-party SDKs**.
 
 ---
 
