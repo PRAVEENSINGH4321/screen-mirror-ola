@@ -49,6 +49,8 @@ class ViewerActivity : AppCompatActivity() {
         private const val PREFS_NAME = "lanmirror_prefs"
         private const val KEY_LAST_PIN = "viewer_last_pin"
         private const val KEY_AUTO_CONNECT = "viewer_auto_connect"
+        private const val KEY_SAVED_HOST_IPS = "viewer_saved_host_ips"
+        private const val MAX_SAVED_HOSTS = 5
         private const val MIN_ZOOM = 1.0f
         private const val MAX_ZOOM = 4.0f
         private const val SOCKET_READ_TIMEOUT_MS = 12_000
@@ -148,6 +150,7 @@ class ViewerActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshHotspotGateway()
+        renderSavedHostChips()
         if (!isConnected.get() && !isConnecting.get()) {
             val gw = hotspotGatewayIp
             val pin = binding.etPin.text?.toString()?.trim().orEmpty()
@@ -206,6 +209,16 @@ class ViewerActivity : AppCompatActivity() {
             val ip = binding.etHostIp.text?.toString()?.trim().orEmpty()
             attemptConnect(ip, Protocol.DEFAULT_PORT)
         }
+
+        binding.btnClearHistory.setOnClickListener {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_SAVED_HOST_IPS)
+                .apply()
+            renderSavedHostChips()
+        }
+
+        renderSavedHostChips()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -535,6 +548,90 @@ class ViewerActivity : AppCompatActivity() {
             binding.btnHotspotConnect.isEnabled = false
             binding.btnHotspotConnect.alpha = 0.55f
             binding.btnHotspotConnect.text = getString(R.string.viewer_hotspot_unavailable)
+            if (binding.etHostIp.text.isNullOrBlank()) {
+                getSavedHostIps().firstOrNull()?.let { recentIp ->
+                    binding.etHostIp.setText(recentIp)
+                }
+            }
+        }
+    }
+
+    private fun getSavedHostIps(): List<String> {
+        val raw = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_SAVED_HOST_IPS, "")
+            .orEmpty()
+        return raw.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(MAX_SAVED_HOSTS)
+    }
+
+    private fun saveHostIpHistory(ip: String) {
+        val cleanIp = ip.trim()
+        if (cleanIp.isEmpty()) return
+        val updated = (listOf(cleanIp) + getSavedHostIps().filterNot { it == cleanIp })
+            .take(MAX_SAVED_HOSTS)
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SAVED_HOST_IPS, updated.joinToString(","))
+            .apply()
+    }
+
+    private fun removeSavedHostIp(ip: String) {
+        val updated = getSavedHostIps().filterNot { it == ip }
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SAVED_HOST_IPS, updated.joinToString(","))
+            .apply()
+        renderSavedHostChips()
+    }
+
+    private fun renderSavedHostChips() {
+        val saved = getSavedHostIps()
+        val container = binding.recentHostsContainer
+        container.removeAllViews()
+
+        if (saved.isEmpty()) {
+            binding.cardRecentHosts.visibility = View.GONE
+            return
+        }
+
+        binding.cardRecentHosts.visibility = View.VISIBLE
+        val marginEndPx = (8 * resources.displayMetrics.density).toInt()
+        val padH = (14 * resources.displayMetrics.density).toInt()
+
+        for (ip in saved) {
+            val chip = Button(this).apply {
+                text = ip
+                isAllCaps = false
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                setBackgroundResource(R.drawable.bg_input)
+                setPadding(padH, 0, padH, 0)
+                minWidth = 0
+                minimumWidth = 0
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    (40 * resources.displayMetrics.density).toInt()
+                ).apply {
+                    marginEnd = marginEndPx
+                }
+                setOnClickListener {
+                    binding.etHostIp.setText(ip)
+                    val pin = binding.etPin.text?.toString()?.trim().orEmpty()
+                    if (pin.length == 4) {
+                        attemptConnect(ip, Protocol.DEFAULT_PORT)
+                    } else {
+                        showStatus(getString(R.string.viewer_err_invalid_pin))
+                        binding.etPin.requestFocus()
+                    }
+                }
+                setOnLongClickListener {
+                    removeSavedHostIp(ip)
+                    true
+                }
+            }
+            container.addView(chip)
         }
     }
 
@@ -646,12 +743,13 @@ class ViewerActivity : AppCompatActivity() {
                     break
                 }
 
-                // Auth passed -> save PIN & enter/stay in streaming mode
+                // Auth passed -> save PIN & host IP history, then enter/stay in streaming mode
                 if (!hasEverAuthenticated) {
                     getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                         .edit()
                         .putString(KEY_LAST_PIN, pin)
                         .apply()
+                    saveHostIpHistory(hostIp)
                 }
                 hasEverAuthenticated = true
                 reconnectAttempt = 0
@@ -811,6 +909,7 @@ class ViewerActivity : AppCompatActivity() {
                 exitStreamingMode()
                 binding.btnConnect.isEnabled = true
                 refreshHotspotGateway()
+                renderSavedHostChips()
                 if (!reason.isNullOrBlank()) {
                     showStatus(reason)
                 }

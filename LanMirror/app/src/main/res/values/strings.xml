@@ -39,6 +39,8 @@
     <string name="viewer_hotspot_btn">Connect to Hotspot Host (%1$s)</string>
     <string name="viewer_hotspot_unavailable">Hotspot gateway not detected</string>
     <string name="viewer_auto_connect">Auto-connect to Hotspot Host on launch</string>
+    <string name="viewer_recent_hosts_title">Saved Host IPs (1-Tap Connect)</string>
+    <string name="viewer_recent_hosts_clear">Clear</string>
     <string name="viewer_discovered_title">Discovered LAN Hosts</string>
     <string name="viewer_no_hosts">Scanning local network for LanMirror hosts…</string>
     <string name="viewer_manual_ip_hint">Host IP (e.g. 192.168.43.1)</string>
