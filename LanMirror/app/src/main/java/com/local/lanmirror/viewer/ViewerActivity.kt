@@ -371,7 +371,9 @@ class ViewerActivity : AppCompatActivity() {
                 }
             }
 
-            override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) = Unit
+            override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+                applyZoomAndPan()
+            }
 
             override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
                 decoder.stop()
@@ -604,6 +606,7 @@ class ViewerActivity : AppCompatActivity() {
             zoomScale = MIN_ZOOM
             panX = 0f
             panY = 0f
+            tv.setTransform(null)
         } else if (cw > 0f && ch > 0f && vw > 0f && vh > 0f) {
             val maxPanX = max(0f, (vw * zoomScale - cw) / 2f)
             val maxPanY = max(0f, (vh * zoomScale - ch) / 2f)
