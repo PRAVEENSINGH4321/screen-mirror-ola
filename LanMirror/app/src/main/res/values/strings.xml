@@ -29,7 +29,8 @@
     <string name="host_orientation_landscape">Force Landscape Screen (Best for Scooter Dashboard)</string>
     <string name="host_dim_screen">Pocket Screen Dimmer (Save Phone Battery &amp; Heat)</string>
     <string name="host_floating_bubble">Floating Bubble Icon (Tap circle to reopen app)</string>
-    <string name="host_btn_overlay_permission">Allow Display Over Apps (For Bubble / Landscape / Dimmer)</string>
+    <string name="host_show_remote_touches">Show Remote Touch Pointer (On phone screen)</string>
+    <string name="host_btn_overlay_permission">Allow Display Over Apps (For Bubble / Landscape / Dimmer / Pointer)</string>
     <string name="host_touch_enabled">Remote Touch: Enabled &amp; Active</string>
     <string name="host_touch_malfunctioning">Remote Touch: Stopped by OS — Toggle Off &amp; On in Settings</string>
     <string name="host_touch_disabled">Remote Touch: Disabled (View-Only)</string>
@@ -41,6 +42,7 @@
     <string name="viewer_hotspot_unavailable">Hotspot gateway not detected</string>
     <string name="viewer_auto_connect">Auto-connect to Hotspot Host on launch</string>
     <string name="viewer_volume_ride_control">Volume Up/Down: Accept / Skip Ride (Ola S1)</string>
+    <string name="viewer_show_touches">Show touches while mirroring (Dashboard)</string>
     <string name="viewer_ride_accept_sent">Accept sent ▲</string>
     <string name="viewer_ride_reject_sent">Skip / Reject sent ▼</string>
     <string name="viewer_recent_hosts_title">Saved Host IPs (1-Tap Connect)</string>

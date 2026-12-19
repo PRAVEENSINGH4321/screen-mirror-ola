@@ -87,6 +87,7 @@ class ScreenShareService : Service() {
         const val EXTRA_FORCE_LANDSCAPE = "extra_force_landscape"
         const val EXTRA_DIM_SCREEN = "extra_dim_screen"
         const val EXTRA_SHOW_FLOATING_BUBBLE = "extra_show_floating_bubble"
+        const val EXTRA_SHOW_REMOTE_TOUCHES = "extra_show_remote_touches"
         const val EXTRA_QUALITY_SHORT_EDGE = "extra_quality_short_edge"
         const val EXTRA_QUALITY_BITRATE = "extra_quality_bitrate"
 
@@ -113,6 +114,13 @@ class ScreenShareService : Service() {
     private var bubbleLayoutParams: WindowManager.LayoutParams? = null
     private var bubbleSnappedRight = true
     private var bubbleVerticalFraction = 0.35f
+
+    @Volatile
+    private var showRemoteTouchesEnabled = false
+    private var remoteTouchPointerView: View? = null
+    private var pointerWindowManager: WindowManager? = null
+    private var pointerLayoutParams: WindowManager.LayoutParams? = null
+    private var pointerSizePx = 0
 
     private var serverSocket: ServerSocket? = null
     private var serverThread: Thread? = null
@@ -166,8 +174,10 @@ class ScreenShareService : Service() {
                     val forceLandscape = intent.getBooleanExtra(EXTRA_FORCE_LANDSCAPE, false)
                     val dimScreen = intent.getBooleanExtra(EXTRA_DIM_SCREEN, false)
                     val showBubble = intent.getBooleanExtra(EXTRA_SHOW_FLOATING_BUBBLE, true)
+                    val showRemoteTouches = intent.getBooleanExtra(EXTRA_SHOW_REMOTE_TOUCHES, false)
                     applyOverlayOptions(forceLandscape, dimScreen)
                     applyFloatingBubble(showBubble)
+                    applyRemoteTouchPointer(showRemoteTouches)
                 }
                 return START_NOT_STICKY
             }
@@ -184,6 +194,7 @@ class ScreenShareService : Service() {
                 val forceLandscape = intent.getBooleanExtra(EXTRA_FORCE_LANDSCAPE, false)
                 val dimScreen = intent.getBooleanExtra(EXTRA_DIM_SCREEN, false)
                 val showBubble = intent.getBooleanExtra(EXTRA_SHOW_FLOATING_BUBBLE, true)
+                val showRemoteTouches = intent.getBooleanExtra(EXTRA_SHOW_REMOTE_TOUCHES, false)
                 val shortEdge = intent.getIntExtra(EXTRA_QUALITY_SHORT_EDGE, 720)
                 val bitrate = intent.getIntExtra(EXTRA_QUALITY_BITRATE, H264Encoder.DEFAULT_BITRATE)
 
@@ -200,6 +211,7 @@ class ScreenShareService : Service() {
                     forceLandscape,
                     dimScreen,
                     showBubble,
+                    showRemoteTouches,
                     shortEdge,
                     bitrate
                 )
@@ -215,6 +227,7 @@ class ScreenShareService : Service() {
         forceLandscape: Boolean,
         dimScreen: Boolean,
         showBubble: Boolean,
+        showRemoteTouches: Boolean,
         shortEdge: Int,
         bitrate: Int
     ) {
@@ -243,6 +256,7 @@ class ScreenShareService : Service() {
         acquireWakeAndWifiLocks()
         applyOverlayOptions(forceLandscape, dimScreen)
         applyFloatingBubble(showBubble)
+        applyRemoteTouchPointer(showRemoteTouches)
 
         val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = try {
@@ -252,6 +266,7 @@ class ScreenShareService : Service() {
             releaseWakeAndWifiLocks()
             applyOverlayOptions(false, false)
             applyFloatingBubble(false)
+            applyRemoteTouchPointer(false)
             _state.value = HostSessionState(
                 isRunning = false,
                 errorMessage = "Screen capture permission failed: ${e.message}"
@@ -264,6 +279,7 @@ class ScreenShareService : Service() {
             releaseWakeAndWifiLocks()
             applyOverlayOptions(false, false)
             applyFloatingBubble(false)
+            applyRemoteTouchPointer(false)
             _state.value = HostSessionState(
                 isRunning = false,
                 errorMessage = "MediaProjection returned null"
@@ -288,6 +304,7 @@ class ScreenShareService : Service() {
             releaseWakeAndWifiLocks()
             applyOverlayOptions(false, false)
             applyFloatingBubble(false)
+            applyRemoteTouchPointer(false)
             try {
                 projection.unregisterCallback(projectionCallback)
                 projection.stop()
@@ -513,6 +530,7 @@ class ScreenShareService : Service() {
                 when (packet.type) {
                     Protocol.TYPE_TOUCH_EVENT -> {
                         val touch = Protocol.decodeTouchEvent(packet.payload)
+                        showRemoteTouchPointer(touch.action, touch.normX, touch.normY)
                         InputBridgeProvider.sendTouch(this, touch.action, touch.normX, touch.normY)
                     }
 
@@ -929,6 +947,133 @@ class ScreenShareService : Service() {
         bubbleLayoutParams = null
     }
 
+    private fun applyRemoteTouchPointer(show: Boolean) {
+        showRemoteTouchesEnabled = show && Settings.canDrawOverlays(this)
+        runOnMain {
+            if (!showRemoteTouchesEnabled) {
+                removeRemoteTouchPointerOnMain()
+                return@runOnMain
+            }
+            if (remoteTouchPointerView != null) return@runOnMain
+
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val overlayContext: Context = if (display != null) {
+                createDisplayContext(display)
+            } else {
+                this
+            }
+            val wm = overlayContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                ?: return@runOnMain
+
+            val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+
+            val density = overlayContext.resources.displayMetrics.density
+            val sizePx = (36f * density).roundToInt()
+            pointerSizePx = sizePx
+
+            val params = WindowManager.LayoutParams(
+                sizePx,
+                sizePx,
+                overlayType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+            }
+
+            val dotView = View(overlayContext).apply {
+                setBackgroundResource(R.drawable.bg_remote_touch_dot)
+                visibility = View.INVISIBLE
+                alpha = 0f
+            }
+
+            try {
+                wm.addView(dotView, params)
+                remoteTouchPointerView = dotView
+                pointerWindowManager = wm
+                pointerLayoutParams = params
+                Log.i(TAG, "Prepared Host remote touch pointer overlay")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed adding remote touch pointer overlay", t)
+            }
+        }
+    }
+
+    private fun showRemoteTouchPointer(action: Byte, normX: Float, normY: Float) {
+        if (!showRemoteTouchesEnabled) return
+        runOnMain {
+            val view = remoteTouchPointerView ?: return@runOnMain
+            val wm = pointerWindowManager ?: return@runOnMain
+            val params = pointerLayoutParams ?: return@runOnMain
+            val (screenW, screenH, _) = readDisplayMetrics()
+            if (screenW <= 0 || screenH <= 0) return@runOnMain
+
+            val half = pointerSizePx / 2
+            params.x = (normX.coerceIn(0f, 1f) * screenW).roundToInt() - half
+            params.y = (normY.coerceIn(0f, 1f) * screenH).roundToInt() - half
+            try {
+                wm.updateViewLayout(view, params)
+            } catch (_: Throwable) {
+                return@runOnMain
+            }
+
+            when (action) {
+                Protocol.TOUCH_DOWN, Protocol.TOUCH_MOVE -> {
+                    view.animate().cancel()
+                    view.scaleX = 1f
+                    view.scaleY = 1f
+                    view.alpha = 1f
+                    view.visibility = View.VISIBLE
+                }
+
+                Protocol.TOUCH_UP -> {
+                    view.animate().cancel()
+                    view.visibility = View.VISIBLE
+                    view.animate()
+                        .scaleX(1.35f)
+                        .scaleY(1.35f)
+                        .alpha(0f)
+                        .setDuration(220L)
+                        .withEndAction {
+                            if (remoteTouchPointerView === view) {
+                                view.visibility = View.INVISIBLE
+                                view.scaleX = 1f
+                                view.scaleY = 1f
+                            }
+                        }
+                        .start()
+                }
+            }
+        }
+    }
+
+    private fun removeRemoteTouchPointerOnMain() {
+        val existing = remoteTouchPointerView
+        val existingWm = pointerWindowManager
+            ?: (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+        if (existing != null && existingWm != null) {
+            try {
+                existing.animate().cancel()
+                existingWm.removeViewImmediate(existing)
+            } catch (_: Throwable) {
+            }
+        }
+        remoteTouchPointerView = null
+        pointerWindowManager = null
+        pointerLayoutParams = null
+    }
+
     private fun openHostActivity() {
         val launchIntent = Intent(this, HostActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -1034,12 +1179,14 @@ class ScreenShareService : Service() {
         if (!isRunning.get() && mediaProjection == null && serverSocket == null) {
             applyOverlayOptions(false, false)
             applyFloatingBubble(false)
+            applyRemoteTouchPointer(false)
             releaseWakeAndWifiLocks()
             return
         }
         isRunning.set(false)
         applyOverlayOptions(false, false)
         applyFloatingBubble(false)
+        applyRemoteTouchPointer(false)
 
         try {
             val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager

@@ -39,6 +39,7 @@ class HostActivity : AppCompatActivity() {
         private const val KEY_FORCE_LANDSCAPE = "host_force_landscape"
         private const val KEY_DIM_SCREEN = "host_dim_screen"
         private const val KEY_SHOW_FLOATING_BUBBLE = "host_show_floating_bubble"
+        private const val KEY_SHOW_REMOTE_TOUCHES = "host_show_remote_touches"
         private const val KEY_QUALITY_PRESET = "host_quality_preset"
         private const val QUALITY_SMOOTH = 0
         private const val QUALITY_BALANCED = 1
@@ -53,6 +54,7 @@ class HostActivity : AppCompatActivity() {
     private var forceLandscape = false
     private var dimScreen = false
     private var showFloatingBubble = true
+    private var showRemoteTouches = false
     private var qualityPreset = QUALITY_BALANCED
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -74,6 +76,7 @@ class HostActivity : AppCompatActivity() {
                 putExtra(ScreenShareService.EXTRA_FORCE_LANDSCAPE, forceLandscape)
                 putExtra(ScreenShareService.EXTRA_DIM_SCREEN, dimScreen)
                 putExtra(ScreenShareService.EXTRA_SHOW_FLOATING_BUBBLE, showFloatingBubble)
+                putExtra(ScreenShareService.EXTRA_SHOW_REMOTE_TOUCHES, showRemoteTouches)
                 putExtra(ScreenShareService.EXTRA_QUALITY_SHORT_EDGE, shortEdge)
                 putExtra(ScreenShareService.EXTRA_QUALITY_BITRATE, bitrate)
             }
@@ -144,7 +147,7 @@ class HostActivity : AppCompatActivity() {
         refreshBatteryStatus()
         renderSessionState(ScreenShareService.state.value)
         if (ScreenShareService.state.value.isRunning &&
-            (forceLandscape || dimScreen || showFloatingBubble) &&
+            (forceLandscape || dimScreen || showFloatingBubble || showRemoteTouches) &&
             Settings.canDrawOverlays(this)
         ) {
             sendLiveDisplayOptions()
@@ -161,6 +164,7 @@ class HostActivity : AppCompatActivity() {
         forceLandscape = prefs.getBoolean(KEY_FORCE_LANDSCAPE, false)
         dimScreen = prefs.getBoolean(KEY_DIM_SCREEN, false)
         showFloatingBubble = prefs.getBoolean(KEY_SHOW_FLOATING_BUBBLE, true)
+        showRemoteTouches = prefs.getBoolean(KEY_SHOW_REMOTE_TOUCHES, false)
         qualityPreset = prefs.getInt(KEY_QUALITY_PRESET, QUALITY_BALANCED)
             .coerceIn(QUALITY_SMOOTH, QUALITY_CRISP)
     }
@@ -196,6 +200,7 @@ class HostActivity : AppCompatActivity() {
         binding.cbForceLandscape.isChecked = forceLandscape
         binding.cbDimScreen.isChecked = dimScreen
         binding.cbFloatingBubble.isChecked = showFloatingBubble
+        binding.cbShowRemoteTouches.isChecked = showRemoteTouches
         refreshOverlayPermissionButton()
 
         binding.cbForceLandscape.setOnCheckedChangeListener { _, isChecked ->
@@ -244,6 +249,21 @@ class HostActivity : AppCompatActivity() {
             }
         }
 
+        binding.cbShowRemoteTouches.setOnCheckedChangeListener { _, isChecked ->
+            showRemoteTouches = isChecked
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_SHOW_REMOTE_TOUCHES, showRemoteTouches)
+                .apply()
+
+            refreshOverlayPermissionButton()
+            if (isChecked && !Settings.canDrawOverlays(this)) {
+                openOverlayPermissionSettings()
+            } else if (ScreenShareService.state.value.isRunning) {
+                sendLiveDisplayOptions()
+            }
+        }
+
         binding.btnOverlayPermission.setOnClickListener {
             openOverlayPermissionSettings()
         }
@@ -262,7 +282,7 @@ class HostActivity : AppCompatActivity() {
     }
 
     private fun refreshOverlayPermissionButton() {
-        val needsPermission = (forceLandscape || dimScreen || showFloatingBubble) &&
+        val needsPermission = (forceLandscape || dimScreen || showFloatingBubble || showRemoteTouches) &&
             !Settings.canDrawOverlays(this)
         binding.btnOverlayPermission.visibility = if (needsPermission) View.VISIBLE else View.GONE
     }
@@ -273,6 +293,7 @@ class HostActivity : AppCompatActivity() {
             putExtra(ScreenShareService.EXTRA_FORCE_LANDSCAPE, forceLandscape)
             putExtra(ScreenShareService.EXTRA_DIM_SCREEN, dimScreen)
             putExtra(ScreenShareService.EXTRA_SHOW_FLOATING_BUBBLE, showFloatingBubble)
+            putExtra(ScreenShareService.EXTRA_SHOW_REMOTE_TOUCHES, showRemoteTouches)
         }
         startService(intent)
     }

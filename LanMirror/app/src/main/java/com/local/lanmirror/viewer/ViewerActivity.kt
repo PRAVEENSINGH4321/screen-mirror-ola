@@ -55,6 +55,7 @@ class ViewerActivity : AppCompatActivity() {
         private const val KEY_LAST_PIN = "viewer_last_pin"
         private const val KEY_AUTO_CONNECT = "viewer_auto_connect"
         private const val KEY_VOLUME_RIDE_CONTROL = "viewer_volume_ride_control"
+        private const val KEY_SHOW_TOUCHES = "viewer_show_touches"
         private const val KEY_SAVED_HOST_IPS = "viewer_saved_host_ips"
         private const val MAX_SAVED_HOSTS = 5
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
@@ -107,6 +108,7 @@ class ViewerActivity : AppCompatActivity() {
     private var autoConnectEnabled = false
     private var autoConnectAttemptedThisLaunch = false
     private var volumeRideControlEnabled = true
+    private var showTouchesEnabled = true
     private var volumeReceiverRegistered = false
     private var lastRideKeyMs = 0L
     private var lastKeyEventHandledMs = 0L
@@ -175,6 +177,7 @@ class ViewerActivity : AppCompatActivity() {
         }
         autoConnectEnabled = prefs.getBoolean(KEY_AUTO_CONNECT, false)
         volumeRideControlEnabled = prefs.getBoolean(KEY_VOLUME_RIDE_CONTROL, true)
+        showTouchesEnabled = prefs.getBoolean(KEY_SHOW_TOUCHES, true)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -310,6 +313,17 @@ class ViewerActivity : AppCompatActivity() {
                 .apply()
         }
 
+        binding.cbShowTouches.isChecked = showTouchesEnabled
+        binding.touchIndicatorView.indicatorEnabled = showTouchesEnabled
+        binding.cbShowTouches.setOnCheckedChangeListener { _, isChecked ->
+            showTouchesEnabled = isChecked
+            binding.touchIndicatorView.indicatorEnabled = isChecked
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_SHOW_TOUCHES, showTouchesEnabled)
+                .apply()
+        }
+
         binding.btnRefreshNetwork.setOnClickListener {
             refreshHotspotGateway()
             startHostDiscovery()
@@ -401,6 +415,9 @@ class ViewerActivity : AppCompatActivity() {
 
         binding.touchOverlay.setOnTouchListener { _, event ->
             if (!isConnected.get()) return@setOnTouchListener false
+
+            binding.touchIndicatorView.isPanMode = panModeEnabled || event.pointerCount >= 2
+            binding.touchIndicatorView.onMirrorTouchEvent(event)
 
             scaleDetector.onTouchEvent(event)
 
@@ -1082,6 +1099,7 @@ class ViewerActivity : AppCompatActivity() {
         binding.streamContainer.visibility = View.VISIBLE
         binding.toolbarActionsScroll.visibility = View.GONE
         binding.tvRideActionFeedback.visibility = View.GONE
+        binding.touchIndicatorView.clearTouches()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         registerVolumeReceiver()
 
@@ -1096,6 +1114,7 @@ class ViewerActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(autoCollapseRunnable)
         mainHandler.removeCallbacks(hideRideFeedbackRunnable)
         binding.tvRideActionFeedback.visibility = View.GONE
+        binding.touchIndicatorView.clearTouches()
         binding.streamContainer.visibility = View.GONE
         binding.setupContainer.visibility = View.VISIBLE
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

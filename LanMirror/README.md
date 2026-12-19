@@ -18,6 +18,7 @@ A lightweight (~1.2 MB), 100% offline Android screen-mirroring & remote-touch ap
   - Tap-vs-drag classification for crisp single-tap clicks, swipes, and long-presses.
   - **Viewer floating toolbar (`☰`, auto-hides after 4s)** with **Zoom (`1.0x–4.0x`)**, **Pinch-to-Zoom & Pan**, **Fill Width**, **`Notif`** (pull down Notification Shade), **`Apps`** (open App Drawer), **Back**, **Home**, and **Recents**.
   - **Volume-Button Ride Controls (Rapido / Multi-Order Popups):** Optional Viewer setting maps **Volume Up → Accept** and **Volume Down → Skip / Cancel (`−`)**, always targeting the **topmost (first) ride card** appearing on screen first (with a brief `Accept sent ▲` / `Skip / Reject sent ▼` confirmation pill on the dashboard).
+  - **Show Touches While Mirroring:** Instant green touch dots, ripple rings, and fading drag trails on the Viewer dashboard (switches to blue during Pan / pinch-zoom; toggleable, ON by default). Optional **Remote Touch Pointer** on the Host phone screen (OFF by default to avoid double dots; requires *Display over other apps*). *(To show physical finger taps on the Host phone itself, use Android Developer Options → Show taps.)*
 - **Host Rider Controls:**
   - **Fixed or Random 4-Digit PIN** authentication.
   - **Quality Presets:** Smooth (`540p · 1.5 Mbps`), Balanced (`720p · 3 Mbps`), Crisp (`720p · 5 Mbps`).

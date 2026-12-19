@@ -102,6 +102,16 @@
                     android:textColor="@color/text_primary"
                     android:textSize="14sp" />
 
+                <CheckBox
+                    android:id="@+id/cbShowTouches"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:buttonTint="@color/accent_host"
+                    android:text="@string/viewer_show_touches"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp" />
+
                 <Button
                     android:id="@+id/btnHotspotConnect"
                     android:layout_width="match_parent"
@@ -262,6 +272,12 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:layout_gravity="center" />
+
+        <com.local.lanmirror.viewer.TouchIndicatorView
+            android:id="@+id/touchIndicatorView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:importantForAccessibility="no" />
 
         <View
             android:id="@+id/touchOverlay"

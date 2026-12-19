@@ -4,5 +4,6 @@
 -keep class com.local.lanmirror.host.ScreenShareService { *; }
 -keep class com.local.lanmirror.viewer.ViewerActivity { *; }
 -keep class com.local.lanmirror.viewer.AspectTextureView { *; }
+-keep class com.local.lanmirror.viewer.TouchIndicatorView { *; }
 -keep class com.local.lanmirror.input.RemoteControlAccessibilityService { *; }
 -keep class com.local.lanmirror.input.InputBridgeProvider { *; }
