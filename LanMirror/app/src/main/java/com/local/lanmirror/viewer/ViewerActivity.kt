@@ -1,14 +1,19 @@
 package com.local.lanmirror.viewer
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.SurfaceTexture
+import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
@@ -49,8 +54,16 @@ class ViewerActivity : AppCompatActivity() {
         private const val PREFS_NAME = "lanmirror_prefs"
         private const val KEY_LAST_PIN = "viewer_last_pin"
         private const val KEY_AUTO_CONNECT = "viewer_auto_connect"
+        private const val KEY_VOLUME_RIDE_CONTROL = "viewer_volume_ride_control"
         private const val KEY_SAVED_HOST_IPS = "viewer_saved_host_ips"
         private const val MAX_SAVED_HOSTS = 5
+        private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
+        private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+        private const val EXTRA_VOLUME_STREAM_VALUE = "android.media.EXTRA_VOLUME_STREAM_VALUE"
+        private const val EXTRA_PREV_VOLUME_STREAM_VALUE = "android.media.EXTRA_PREV_VOLUME_STREAM_VALUE"
+        private const val RIDE_KEY_DEBOUNCE_MS = 450L
+        private const val KEY_EVENT_RECEIVER_SUPPRESS_MS = 600L
+        private const val RIDE_FEEDBACK_HIDE_MS = 1_300L
         private const val MIN_ZOOM = 1.0f
         private const val MAX_ZOOM = 4.0f
         private const val SOCKET_READ_TIMEOUT_MS = 12_000
@@ -93,9 +106,38 @@ class ViewerActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var autoConnectEnabled = false
     private var autoConnectAttemptedThisLaunch = false
+    private var volumeRideControlEnabled = true
+    private var volumeReceiverRegistered = false
+    private var lastRideKeyMs = 0L
+    private var lastKeyEventHandledMs = 0L
     private val autoCollapseRunnable = Runnable {
         if (!isDestroyed && !isFinishing) {
             binding.toolbarActionsScroll.visibility = View.GONE
+        }
+    }
+    private val hideRideFeedbackRunnable = Runnable {
+        if (!isDestroyed && !isFinishing) {
+            binding.tvRideActionFeedback.visibility = View.GONE
+        }
+    }
+    private val volumeChangeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_VOLUME_CHANGED) return
+            if (!volumeRideControlEnabled || !isConnected.get()) return
+            val now = SystemClock.uptimeMillis()
+            if (now - lastKeyEventHandledMs <= KEY_EVENT_RECEIVER_SUPPRESS_MS) return
+
+            val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
+            if (streamType != AudioManager.STREAM_MUSIC &&
+                streamType != AudioManager.STREAM_RING &&
+                streamType != AudioManager.STREAM_SYSTEM
+            ) {
+                return
+            }
+            val prevVal = intent.getIntExtra(EXTRA_PREV_VOLUME_STREAM_VALUE, -1)
+            val newVal = intent.getIntExtra(EXTRA_VOLUME_STREAM_VALUE, -1)
+            if (prevVal < 0 || newVal < 0 || newVal == prevVal) return
+            triggerRideVolumeAction(accept = newVal > prevVal)
         }
     }
 
@@ -132,6 +174,7 @@ class ViewerActivity : AppCompatActivity() {
             }
         }
         autoConnectEnabled = prefs.getBoolean(KEY_AUTO_CONNECT, false)
+        volumeRideControlEnabled = prefs.getBoolean(KEY_VOLUME_RIDE_CONTROL, true)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -151,6 +194,9 @@ class ViewerActivity : AppCompatActivity() {
         super.onResume()
         refreshHotspotGateway()
         renderSavedHostChips()
+        if (isConnected.get() || binding.streamContainer.visibility == View.VISIBLE) {
+            registerVolumeReceiver()
+        }
         if (!isConnected.get() && !isConnecting.get()) {
             val gw = hotspotGatewayIp
             val pin = binding.etPin.text?.toString()?.trim().orEmpty()
@@ -168,14 +214,79 @@ class ViewerActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        unregisterVolumeReceiver()
         lanDiscovery.stopDiscovery()
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(autoCollapseRunnable)
+        mainHandler.removeCallbacks(hideRideFeedbackRunnable)
+        unregisterVolumeReceiver()
         disconnect(null)
         lanDiscovery.stopDiscovery()
         super.onDestroy()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (volumeRideControlEnabled && isConnected.get()) {
+            val code = event.keyCode
+            if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                lastKeyEventHandledMs = SystemClock.uptimeMillis()
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    triggerRideVolumeAction(accept = code == KeyEvent.KEYCODE_VOLUME_UP)
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun triggerRideVolumeAction(accept: Boolean) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastRideKeyMs < RIDE_KEY_DEBOUNCE_MS) return
+        lastRideKeyMs = now
+
+        val action = if (accept) Protocol.NAV_RIDE_ACCEPT else Protocol.NAV_RIDE_REJECT
+        sendGlobalAction(action)
+
+        runOnUiThread {
+            if (isDestroyed || isFinishing) return@runOnUiThread
+            mainHandler.removeCallbacks(hideRideFeedbackRunnable)
+            binding.tvRideActionFeedback.text = getString(
+                if (accept) R.string.viewer_ride_accept_sent else R.string.viewer_ride_reject_sent
+            )
+            binding.tvRideActionFeedback.setTextColor(
+                ContextCompat.getColor(
+                    this,
+                    if (accept) R.color.accent_host else R.color.accent_warning
+                )
+            )
+            binding.tvRideActionFeedback.visibility = View.VISIBLE
+            mainHandler.postDelayed(hideRideFeedbackRunnable, RIDE_FEEDBACK_HIDE_MS)
+        }
+    }
+
+    private fun registerVolumeReceiver() {
+        if (volumeReceiverRegistered) return
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                volumeChangeReceiver,
+                IntentFilter(ACTION_VOLUME_CHANGED),
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            volumeReceiverRegistered = true
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterVolumeReceiver() {
+        if (!volumeReceiverRegistered) return
+        volumeReceiverRegistered = false
+        try {
+            unregisterReceiver(volumeChangeReceiver)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun setupPreConnectUi() {
@@ -187,6 +298,15 @@ class ViewerActivity : AppCompatActivity() {
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_AUTO_CONNECT, autoConnectEnabled)
+                .apply()
+        }
+
+        binding.cbVolumeRideControl.isChecked = volumeRideControlEnabled
+        binding.cbVolumeRideControl.setOnCheckedChangeListener { _, isChecked ->
+            volumeRideControlEnabled = isChecked
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_VOLUME_RIDE_CONTROL, volumeRideControlEnabled)
                 .apply()
         }
 
@@ -779,8 +899,13 @@ class ViewerActivity : AppCompatActivity() {
                                 surfaceToUse = currentSurface
                             }
                             runOnUiThread {
+                                if (isDestroyed || isFinishing) return@runOnUiThread
                                 binding.textureView.setAspectRatio(cfg.width, cfg.height)
-                                binding.textureView.post { applyZoomAndPan() }
+                                binding.textureView.post {
+                                    if (!isDestroyed && !isFinishing) {
+                                        applyZoomAndPan()
+                                    }
+                                }
                             }
                             if (surfaceToUse != null && surfaceToUse.isValid) {
                                 decoder.configure(cfg.width, cfg.height, cfg.csd, surfaceToUse)
@@ -956,7 +1081,9 @@ class ViewerActivity : AppCompatActivity() {
         binding.setupContainer.visibility = View.GONE
         binding.streamContainer.visibility = View.VISIBLE
         binding.toolbarActionsScroll.visibility = View.GONE
+        binding.tvRideActionFeedback.visibility = View.GONE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        registerVolumeReceiver()
 
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.systemBarsBehavior =
@@ -965,7 +1092,10 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private fun exitStreamingMode() {
+        unregisterVolumeReceiver()
         mainHandler.removeCallbacks(autoCollapseRunnable)
+        mainHandler.removeCallbacks(hideRideFeedbackRunnable)
+        binding.tvRideActionFeedback.visibility = View.GONE
         binding.streamContainer.visibility = View.GONE
         binding.setupContainer.visibility = View.VISIBLE
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

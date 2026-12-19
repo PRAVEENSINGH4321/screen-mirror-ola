@@ -40,6 +40,9 @@
     <string name="viewer_hotspot_btn">Connect to Hotspot Host (%1$s)</string>
     <string name="viewer_hotspot_unavailable">Hotspot gateway not detected</string>
     <string name="viewer_auto_connect">Auto-connect to Hotspot Host on launch</string>
+    <string name="viewer_volume_ride_control">Volume Up/Down: Accept / Skip Ride (Ola S1)</string>
+    <string name="viewer_ride_accept_sent">Accept sent ▲</string>
+    <string name="viewer_ride_reject_sent">Skip / Reject sent ▼</string>
     <string name="viewer_recent_hosts_title">Saved Host IPs (1-Tap Connect)</string>
     <string name="viewer_recent_hosts_clear">Clear</string>
     <string name="viewer_discovered_title">Discovered LAN Hosts</string>
@@ -72,5 +75,5 @@
     <string name="notification_action_stop">Stop</string>
 
     <string name="accessibility_service_label">LanMirror Remote Touch</string>
-    <string name="accessibility_service_description">Allows a connected LanMirror Viewer (such as your scooter dashboard) to inject taps, swipes, and Back/Home/Recents/Notification actions over your local Wi-Fi network.</string>
+    <string name="accessibility_service_description">Allows a connected LanMirror Viewer (such as your scooter dashboard) to inject taps, swipes, Back/Home/Recents/Notification actions, and manual Volume-button Accept/Skip clicks over your local Wi-Fi network.</string>
 </resources>

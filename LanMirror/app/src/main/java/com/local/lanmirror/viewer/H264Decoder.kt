@@ -23,6 +23,7 @@ class H264Decoder {
     private val codecLock = Any()
     private var codec: MediaCodec? = null
     private val running = AtomicBoolean(false)
+    @Volatile
     private var outputThread: Thread? = null
 
     private var lastWidth = 0

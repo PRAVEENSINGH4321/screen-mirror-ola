@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.ServiceInfo
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
@@ -33,6 +34,7 @@ import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -98,6 +100,7 @@ class ScreenShareService : Service() {
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
+    @Volatile
     private var encoder: H264Encoder? = null
     private var lanDiscovery: LanDiscovery? = null
 
@@ -382,14 +385,16 @@ class ScreenShareService : Service() {
         synchronized(encoderLock) {
             if (!isRunning.get()) return
             val oldEnc = encoder
+            var nextEnc: H264Encoder? = null
             try {
-                val nextEnc = createEncoderWithFallback(rawW, rawH)
+                nextEnc = createEncoderWithFallback(rawW, rawH)
                 virtualDisplay?.resize(nextEnc.width, nextEnc.height, dpi)
                 virtualDisplay?.surface = nextEnc.inputSurface
                 encoder = nextEnc
                 oldEnc?.stop()
                 Log.i(TAG, "Recovered H.264 encoder (${nextEnc.width}x${nextEnc.height})")
             } catch (t: Throwable) {
+                nextEnc?.stop()
                 Log.e(TAG, "Encoder recovery failed", t)
             }
         }
@@ -411,13 +416,15 @@ class ScreenShareService : Service() {
                 return
             }
             Log.i(TAG, "Display rotated/resized -> reconfiguring encoder to ${encW}x${encH}")
+            var nextEncoder: H264Encoder? = null
             try {
-                val nextEncoder = createEncoderWithFallback(newRawW, newRawH)
+                nextEncoder = createEncoderWithFallback(newRawW, newRawH)
                 virtualDisplay?.resize(nextEncoder.width, nextEncoder.height, newDpi)
                 virtualDisplay?.surface = nextEncoder.inputSurface
                 encoder = nextEncoder
                 currentEnc?.stop()
             } catch (t: Throwable) {
+                nextEncoder?.stop()
                 Log.e(TAG, "Failed reconfiguring encoder on display change", t)
             }
         }
@@ -611,8 +618,16 @@ class ScreenShareService : Service() {
         }
     }
 
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     private fun applyOverlayOptions(forceLandscape: Boolean, dimScreen: Boolean) {
-        mainHandler.post {
+        runOnMain {
             val needsOverlay = (forceLandscape || dimScreen) && Settings.canDrawOverlays(this)
             if (!needsOverlay) {
                 val existing = orientationOverlayView
@@ -626,7 +641,7 @@ class ScreenShareService : Service() {
                 }
                 orientationOverlayView = null
                 overlayWindowManager = null
-                return@post
+                return@runOnMain
             }
 
             val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -667,7 +682,7 @@ class ScreenShareService : Service() {
                 try {
                     existingWm.updateViewLayout(existingView, params)
                     Log.i(TAG, "Updated Host overlay (landscape=$forceLandscape, dim=$dimScreen)")
-                    return@post
+                    return@runOnMain
                 } catch (_: Throwable) {
                     orientationOverlayView = null
                     overlayWindowManager = null
@@ -682,7 +697,7 @@ class ScreenShareService : Service() {
                 this
             }
             val wm = overlayContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-                ?: return@post
+                ?: return@runOnMain
 
             try {
                 val view = View(overlayContext).apply {
@@ -700,15 +715,15 @@ class ScreenShareService : Service() {
 
     @SuppressLint("ClickableViewAccessibility", "InflateParams")
     private fun applyFloatingBubble(show: Boolean) {
-        mainHandler.post {
+        runOnMain {
             if (!show || !Settings.canDrawOverlays(this)) {
                 removeFloatingBubbleOnMain()
-                return@post
+                return@runOnMain
             }
 
             if (floatingBubbleView != null) {
                 updateBubbleStatusDot(_state.value.connectedViewerIp != null)
-                return@post
+                return@runOnMain
             }
 
             val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
@@ -719,7 +734,7 @@ class ScreenShareService : Service() {
                 this
             }
             val wm = overlayContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-                ?: return@post
+                ?: return@runOnMain
 
             val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -758,7 +773,16 @@ class ScreenShareService : Service() {
                 LayoutInflater.from(overlayContext).inflate(R.layout.view_floating_bubble, null)
             } catch (t: Throwable) {
                 Log.w(TAG, "Failed inflating floating bubble", t)
-                return@post
+                return@runOnMain
+            }
+
+            bubbleView.findViewById<View>(R.id.ivBubbleIcon)?.apply {
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setOval(0, 0, view.width, view.height)
+                    }
+                }
+                clipToOutline = true
             }
 
             val touchSlop = ViewConfiguration.get(overlayContext).scaledTouchSlop

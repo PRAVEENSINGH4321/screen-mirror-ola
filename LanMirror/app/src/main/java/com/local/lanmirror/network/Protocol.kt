@@ -35,6 +35,8 @@ object Protocol {
     const val NAV_RECENTS: Byte = 3
     const val NAV_NOTIFICATIONS: Byte = 4
     const val NAV_APP_DRAWER: Byte = 5
+    const val NAV_RIDE_ACCEPT: Byte = 6
+    const val NAV_RIDE_REJECT: Byte = 7
 
     const val AUTH_OK = "OK"
     const val AUTH_DENIED = "DENIED"

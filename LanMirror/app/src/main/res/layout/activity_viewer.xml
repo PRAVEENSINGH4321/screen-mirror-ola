@@ -92,6 +92,16 @@
                     android:textColor="@color/text_primary"
                     android:textSize="14sp" />
 
+                <CheckBox
+                    android:id="@+id/cbVolumeRideControl"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:buttonTint="@color/accent_host"
+                    android:text="@string/viewer_volume_ride_control"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp" />
+
                 <Button
                     android:id="@+id/btnHotspotConnect"
                     android:layout_width="match_parent"
@@ -273,6 +283,22 @@
             android:text="@string/viewer_reconnecting"
             android:textColor="@color/accent_warning"
             android:textSize="13sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/tvRideActionFeedback"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="24dp"
+            android:background="@drawable/bg_toolbar"
+            android:paddingStart="18dp"
+            android:paddingTop="10dp"
+            android:paddingEnd="18dp"
+            android:paddingBottom="10dp"
+            android:textColor="@color/accent_host"
+            android:textSize="15sp"
             android:textStyle="bold"
             android:visibility="gone" />
 

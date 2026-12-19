@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Path
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
@@ -17,9 +18,12 @@ import android.util.Log
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.local.lanmirror.network.Protocol
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.max
 
 /**
  * Optional AccessibilityService for injecting low-latency reverse touch gestures (0x04)
@@ -188,9 +192,21 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     fun performNavAction(action: Byte) {
         mainHandler.post {
             try {
-                if (action == Protocol.NAV_APP_DRAWER) {
-                    dispatchAppDrawerSwipe()
-                    return@post
+                when (action) {
+                    Protocol.NAV_APP_DRAWER -> {
+                        dispatchAppDrawerSwipe()
+                        return@post
+                    }
+
+                    Protocol.NAV_RIDE_ACCEPT -> {
+                        handleRideAccept()
+                        return@post
+                    }
+
+                    Protocol.NAV_RIDE_REJECT -> {
+                        handleRideReject()
+                        return@post
+                    }
                 }
                 val globalAction = when (action) {
                     Protocol.NAV_BACK -> GLOBAL_ACTION_BACK
@@ -203,6 +219,364 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             } catch (t: Throwable) {
                 Log.w(TAG, "performNavAction error", t)
             }
+        }
+    }
+
+    private data class NodeCandidate(
+        val node: AccessibilityNodeInfo,
+        val bounds: Rect,
+        val windowRoot: AccessibilityNodeInfo
+    )
+
+    private fun handleRideAccept() {
+        ensureScreenDimensions()
+        val topAccept = findTopmostAcceptCandidate()
+        if (topAccept == null) {
+            Log.i(TAG, "Ride accept: no visible Accept button found")
+            return
+        }
+        Log.i(TAG, "Ride accept: clicking topmost Accept at ${topAccept.bounds}")
+        clickNodeOrTap(topAccept.node, topAccept.bounds)
+    }
+
+    private fun handleRideReject() {
+        ensureScreenDimensions()
+        val topAccept = findTopmostAcceptCandidate()
+
+        // Tier 1: Clickable button directly to the left of topmost Accept (Rapido circular "−")
+        if (topAccept != null) {
+            val sibling = findRejectSiblingLeftOfAccept(topAccept)
+            if (sibling != null) {
+                Log.i(TAG, "Ride reject (Tier 1 sibling): clicking at ${sibling.bounds}")
+                clickNodeOrTap(sibling.node, sibling.bounds)
+                return
+            }
+        }
+
+        // Tier 2: Text / contentDescription match (same row when Accept exists; strong words only otherwise)
+        val textReject = findRejectTextCandidate(topAccept)
+        if (textReject != null) {
+            Log.i(TAG, "Ride reject (Tier 2 text): clicking at ${textReject.bounds}")
+            clickNodeOrTap(textReject.node, textReject.bounds)
+            return
+        }
+
+        // Tier 3: Geometric tap fallback directly left of topmost Accept circle
+        if (topAccept != null && cachedScreenW > 0 && cachedScreenH > 0) {
+            val ab = topAccept.bounds
+            val minX = cachedScreenW * 0.18f
+            val maxX = (ab.left - 10f).coerceAtLeast(1f)
+            val tapX = (ab.left - ab.height() * 0.75f).coerceIn(
+                minX.coerceAtMost(maxX),
+                maxX
+            )
+            val tapY = ab.centerY().toFloat().coerceIn(0f, (cachedScreenH - 1).toFloat())
+            Log.i(TAG, "Ride reject (Tier 3 geometric tap): ($tapX, $tapY)")
+            resetGestureState()
+            dispatchQuickTap(tapX, tapY)
+            return
+        }
+
+        Log.i(TAG, "Ride reject: no visible order cancel/skip button found")
+    }
+
+    private fun collectTargetWindowRoots(): List<AccessibilityNodeInfo> {
+        val roots = ArrayList<AccessibilityNodeInfo>(4)
+        val seenPkg = HashSet<String>()
+        try {
+            val winList = windows
+            if (!winList.isNullOrEmpty()) {
+                // Sort highest layer first so floating overlays/popups are scanned too
+                for (win in winList.sortedByDescending { it.layer }) {
+                    val type = win.type
+                    if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
+                        type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+                    ) {
+                        continue
+                    }
+                    val root = try {
+                        win.root
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    val pkg = root.packageName?.toString().orEmpty()
+                    if (pkg == packageName || pkg == "com.android.systemui") continue
+                    roots.add(root)
+                    if (pkg.isNotEmpty()) seenPkg.add(pkg)
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "windows query failed, falling back to rootInActiveWindow", t)
+        }
+
+        val activeRoot = try {
+            rootInActiveWindow
+        } catch (_: Throwable) {
+            null
+        }
+        if (activeRoot != null) {
+            val pkg = activeRoot.packageName?.toString().orEmpty()
+            if (pkg != packageName && pkg != "com.android.systemui" &&
+                (roots.isEmpty() || !seenPkg.contains(pkg))
+            ) {
+                roots.add(activeRoot)
+            }
+        }
+        return roots
+    }
+
+    private fun findTopmostAcceptCandidate(): NodeCandidate? {
+        val roots = collectTargetWindowRoots()
+        val candidates = ArrayList<NodeCandidate>()
+        val maxBtnH = (cachedScreenH * 0.16f).toInt().coerceAtLeast(180)
+
+        for (root in roots) {
+            val matches = try {
+                root.findAccessibilityNodeInfosByText("Accept")
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+
+            for (raw in matches) {
+                if (!raw.isVisibleToUser) continue
+                val text = raw.text?.toString()?.trim().orEmpty()
+                val desc = raw.contentDescription?.toString()?.trim().orEmpty()
+                if (!isAcceptLabel(text) && !isAcceptLabel(desc)) continue
+
+                val target = resolveClickableTarget(raw, maxLevels = 4)
+                val rect = Rect()
+                target.getBoundsInScreen(rect)
+                if (!isValidButtonBounds(rect, maxBtnH)) {
+                    raw.getBoundsInScreen(rect)
+                    if (!isValidButtonBounds(rect, maxBtnH)) continue
+                    addDedupCandidate(candidates, NodeCandidate(raw, rect, root))
+                } else {
+                    addDedupCandidate(candidates, NodeCandidate(target, rect, root))
+                }
+            }
+        }
+
+        // Also check contentDescription-only "Accept" buttons via bounded BFS if text lookup missed
+        if (candidates.isEmpty()) {
+            for (root in roots) {
+                traverseNodes(root, maxNodes = 450) { node ->
+                    if (!node.isVisibleToUser) return@traverseNodes
+                    val text = node.text?.toString()?.trim().orEmpty()
+                    val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                    if (!isAcceptLabel(text) && !isAcceptLabel(desc)) return@traverseNodes
+
+                    val target = resolveClickableTarget(node, maxLevels = 4)
+                    val rect = Rect()
+                    target.getBoundsInScreen(rect)
+                    if (isValidButtonBounds(rect, maxBtnH)) {
+                        addDedupCandidate(candidates, NodeCandidate(target, rect, root))
+                    }
+                }
+            }
+        }
+
+        // Smallest top coordinate = first order appearing on screen
+        return candidates.minByOrNull { it.bounds.top }
+    }
+
+    private fun findRejectSiblingLeftOfAccept(accept: NodeCandidate): NodeCandidate? {
+        val ab = accept.bounds
+        val rowTolerance = max(ab.height(), 80)
+        val minSize = 20
+        val maxSize = (ab.height() * 2.5f).toInt().coerceAtLeast(180)
+        val maxGapPx = (ab.height() * 1.4f).toInt().coerceAtLeast(100)
+
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestRect: Rect? = null
+        var bestHorizontalGap = Int.MAX_VALUE
+
+        traverseNodes(accept.windowRoot, maxNodes = 450) { node ->
+            if (!node.isVisibleToUser) return@traverseNodes
+            if (!isNodeClickable(node)) return@traverseNodes
+
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.width() !in minSize..maxSize || rect.height() !in minSize..maxSize) {
+                return@traverseNodes
+            }
+            if (rect.centerX() >= ab.left) return@traverseNodes
+            if (rect.right > ab.left + (ab.height() * 0.4f).toInt()) return@traverseNodes
+            if (abs(rect.centerY() - ab.centerY()) > rowTolerance) return@traverseNodes
+
+            val gap = (ab.left - rect.right).coerceAtLeast(0)
+            if (gap > maxGapPx) return@traverseNodes
+
+            if (gap < bestHorizontalGap) {
+                bestHorizontalGap = gap
+                bestNode = node
+                bestRect = rect
+            }
+        }
+
+        val chosen = bestNode ?: return null
+        val chosenRect = bestRect ?: return null
+        return NodeCandidate(chosen, chosenRect, accept.windowRoot)
+    }
+
+    private fun findRejectTextCandidate(topAccept: NodeCandidate?): NodeCandidate? {
+        val roots = if (topAccept != null) listOf(topAccept.windowRoot) else collectTargetWindowRoots()
+        val candidates = ArrayList<NodeCandidate>()
+        val maxBtnH = (cachedScreenH * 0.16f).toInt().coerceAtLeast(180)
+        val ab = topAccept?.bounds
+        val rowTolerance = if (ab != null) max(ab.height(), 80) else 0
+        val requireStrongWord = topAccept == null
+
+        for (root in roots) {
+            traverseNodes(root, maxNodes = 450) { node ->
+                if (!node.isVisibleToUser) return@traverseNodes
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                if (!isRejectLabel(text, requireStrongWord) &&
+                    !isRejectLabel(desc, requireStrongWord)
+                ) {
+                    return@traverseNodes
+                }
+
+                val target = resolveClickableTarget(node, maxLevels = 4)
+                val rect = Rect()
+                target.getBoundsInScreen(rect)
+                if (!isValidButtonBounds(rect, maxBtnH)) return@traverseNodes
+
+                if (ab != null) {
+                    if (abs(rect.centerY() - ab.centerY()) > rowTolerance) return@traverseNodes
+                    if (rect.centerX() >= ab.left) return@traverseNodes
+                }
+                addDedupCandidate(candidates, NodeCandidate(target, rect, root))
+            }
+        }
+
+        return if (ab != null) {
+            candidates.minByOrNull { abs(ab.left - it.bounds.right) }
+        } else {
+            candidates.minByOrNull { it.bounds.top }
+        }
+    }
+
+    private fun isAcceptLabel(raw: String): Boolean {
+        if (raw.isEmpty()) return false
+        if (raw.equals("accept", ignoreCase = true)) return true
+        return raw.startsWith("accept", ignoreCase = true) &&
+            !raw.startsWith("accepted", ignoreCase = true) &&
+            raw.length <= 16
+    }
+
+    private fun isRejectLabel(raw: String, requireStrongWord: Boolean): Boolean {
+        if (raw.isEmpty()) return false
+        val lower = raw.lowercase()
+        val strongWords = listOf("reject", "decline", "skip")
+        if (strongWords.any { w -> lower == w || (lower.startsWith(w) && lower.length <= 14) }) {
+            return true
+        }
+        if (requireStrongWord) return false
+
+        val symbols = setOf("-", "−", "–", "×", "✕", "x")
+        if (lower in symbols) return true
+        val softWords = listOf("cancel", "ignore", "dismiss")
+        return softWords.any { w -> lower == w || (lower.startsWith(w) && lower.length <= 14) }
+    }
+
+    private fun isNodeClickable(node: AccessibilityNodeInfo): Boolean {
+        if (node.isClickable) return true
+        return try {
+            node.actionList?.any { it.id == AccessibilityNodeInfo.ACTION_CLICK } == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun resolveClickableTarget(
+        start: AccessibilityNodeInfo,
+        maxLevels: Int
+    ): AccessibilityNodeInfo {
+        if (isNodeClickable(start)) return start
+        var current: AccessibilityNodeInfo? = start
+        val maxW = (cachedScreenW * 0.85f).toInt().coerceAtLeast(600)
+        val maxH = (cachedScreenH * 0.20f).toInt().coerceAtLeast(240)
+        for (i in 0 until maxLevels) {
+            val parent = try {
+                current?.parent
+            } catch (_: Throwable) {
+                null
+            } ?: break
+            val rect = Rect()
+            parent.getBoundsInScreen(rect)
+            if (rect.width() > maxW && rect.height() > maxH) break
+            if (isNodeClickable(parent)) return parent
+            current = parent
+        }
+        return start
+    }
+
+    private fun isValidButtonBounds(rect: Rect, maxBtnH: Int): Boolean {
+        if (rect.width() <= 16 || rect.height() <= 16) return false
+        if (rect.height() > maxBtnH) return false
+        if (cachedScreenH > 0 && (rect.bottom <= 0 || rect.top >= cachedScreenH)) return false
+        if (cachedScreenW > 0 && (rect.right <= 0 || rect.left >= cachedScreenW)) return false
+        return true
+    }
+
+    private fun addDedupCandidate(
+        list: MutableList<NodeCandidate>,
+        candidate: NodeCandidate
+    ) {
+        val dup = list.any {
+            abs(it.bounds.centerY() - candidate.bounds.centerY()) <= 24 &&
+                abs(it.bounds.centerX() - candidate.bounds.centerX()) <= 24
+        }
+        if (!dup) list.add(candidate)
+    }
+
+    private fun traverseNodes(
+        root: AccessibilityNodeInfo,
+        maxNodes: Int,
+        visitor: (AccessibilityNodeInfo) -> Unit
+    ) {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < maxNodes) {
+            val node = queue.removeFirst()
+            visited++
+            visitor(node)
+            val count = try {
+                node.childCount
+            } catch (_: Throwable) {
+                0
+            }
+            for (i in 0 until count) {
+                val child = try {
+                    node.getChild(i)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                queue.add(child)
+            }
+        }
+    }
+
+    private fun clickNodeOrTap(node: AccessibilityNodeInfo, bounds: Rect) {
+        val clicked = try {
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } catch (t: Throwable) {
+            Log.w(TAG, "ACTION_CLICK failed, falling back to tap", t)
+            false
+        }
+        if (!clicked) {
+            val tx = bounds.centerX().toFloat().coerceIn(0f, max(0, cachedScreenW - 1).toFloat())
+            val ty = bounds.centerY().toFloat().coerceIn(0f, max(0, cachedScreenH - 1).toFloat())
+            resetGestureState()
+            dispatchQuickTap(tx, ty)
+        }
+    }
+
+    private fun ensureScreenDimensions() {
+        if (cachedScreenW <= 0 || cachedScreenH <= 0) {
+            refreshScreenDimensions()
         }
     }
 

@@ -16,7 +16,8 @@ A lightweight (~1.2 MB), 100% offline Android screen-mirroring & remote-touch ap
 - **Remote Touch & Navigation (`AccessibilityService`):**
   - Isolated in a dedicated `:input` process for stability.
   - Tap-vs-drag classification for crisp single-tap clicks, swipes, and long-presses.
-  - Viewer floating toolbar (`☰`, auto-hides after 4s) with **Zoom (`1.0x–4.0x`)**, **Pinch-to-Zoom & Pan**, **Fill Width**, **`Notif`** (pull down Notification Shade), **`Apps`** (open App Drawer), **Back**, **Home**, and **Recents**.
+  - **Viewer floating toolbar (`☰`, auto-hides after 4s)** with **Zoom (`1.0x–4.0x`)**, **Pinch-to-Zoom & Pan**, **Fill Width**, **`Notif`** (pull down Notification Shade), **`Apps`** (open App Drawer), **Back**, **Home**, and **Recents**.
+  - **Volume-Button Ride Controls (Rapido / Multi-Order Popups):** Optional Viewer setting maps **Volume Up → Accept** and **Volume Down → Skip / Cancel (`−`)**, always targeting the **topmost (first) ride card** appearing on screen first (with a brief `Accept sent ▲` / `Skip / Reject sent ▼` confirmation pill on the dashboard).
 - **Host Rider Controls:**
   - **Fixed or Random 4-Digit PIN** authentication.
   - **Quality Presets:** Smooth (`540p · 1.5 Mbps`), Balanced (`720p · 3 Mbps`), Crisp (`720p · 5 Mbps`).
@@ -74,7 +75,7 @@ To stop MIUI from killing the Accessibility touch service after a session:
    - Sideloaded APKs have Accessibility / Overlay permissions locked by default on Android 13+.
    - **Fix:** Open **Settings → Apps → LanMirror (App info)** → tap **`⋮` (top-right corner)** → **Allow restricted settings** → then enable **LanMirror Remote Touch** and **Display over other apps**.
 2. **Remote Touch stops working or shows *"This service is malfunctioning"* (POCO / Xiaomi / OnePlus / Oppo):**
-   - **Quick fix:** Sometimes Android/MIUI requires you to toggle **Settings → Accessibility → Downloaded apps → LanMirror Remote Touch** **OFF and back ON** before starting remote control.
+   - **Quick fix:** Sometimes Android/MIUI requires you to toggle **Settings → Accessibility → Downloaded apps → LanMirror Remote Touch** **OFF and back ON** before starting remote control (also required once after updating to `v2.9.0+` so the new `canRetrieveWindowContent` capability activates for Volume-button Accept/Skip).
    - **To prevent it from stopping between rides:**
      1. In **App info → LanMirror**, turn **Autostart → ON** and **Battery saver → No restrictions** (or tap **Allow Background Battery** in LanMirror Host Mode).
      2. *(MIUI)* Open Recents → long-press **LanMirror** → tap the **Lock (🔒)** icon.
@@ -110,7 +111,7 @@ Frame layout: `[1-byte packetType][4-byte big-endian payloadLength][payloadBytes
 | `0x02` | Video Config | `width (4B)` + `height (4B)` + H.264 SPS/PPS bytes |
 | `0x03` | Video Frame | H.264 NAL unit bytes |
 | `0x04` | Touch Event | `action (1B: 0=DOWN, 1=MOVE, 2=UP)` + `normX (4B float)` + `normY (4B float)` |
-| `0x05` | Global Action | `action (1B: 1=BACK, 2=HOME, 3=RECENTS, 4=NOTIF, 5=APP_DRAWER)` |
+| `0x05` | Global Action | `action (1B: 1=BACK, 2=HOME, 3=RECENTS, 4=NOTIF, 5=APP_DRAWER, 6=RIDE_ACCEPT, 7=RIDE_REJECT)` |
 | `0x06` | Heartbeat | Empty keepalive (`0B`) |
 
 ---

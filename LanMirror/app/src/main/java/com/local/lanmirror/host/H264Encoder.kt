@@ -61,6 +61,7 @@ class H264Encoder(
         }
     }
 
+    @Volatile
     private var codec: MediaCodec? = null
     var inputSurface: Surface? = null
         private set
