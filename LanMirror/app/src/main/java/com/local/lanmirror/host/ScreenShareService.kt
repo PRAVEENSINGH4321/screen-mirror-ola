@@ -1,5 +1,6 @@
 package com.local.lanmirror.host
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -12,6 +13,7 @@ import android.content.pm.ActivityInfo
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
@@ -27,9 +29,13 @@ import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.Gravity
+import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.local.lanmirror.R
 import com.local.lanmirror.input.InputBridgeProvider
 import com.local.lanmirror.network.LanDiscovery
@@ -46,6 +52,8 @@ import java.net.Socket
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 data class HostSessionState(
     val isRunning: Boolean = false,
@@ -76,6 +84,7 @@ class ScreenShareService : Service() {
         const val EXTRA_PIN = "extra_pin"
         const val EXTRA_FORCE_LANDSCAPE = "extra_force_landscape"
         const val EXTRA_DIM_SCREEN = "extra_dim_screen"
+        const val EXTRA_SHOW_FLOATING_BUBBLE = "extra_show_floating_bubble"
         const val EXTRA_QUALITY_SHORT_EDGE = "extra_quality_short_edge"
         const val EXTRA_QUALITY_BITRATE = "extra_quality_bitrate"
 
@@ -96,6 +105,11 @@ class ScreenShareService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var orientationOverlayView: View? = null
     private var overlayWindowManager: WindowManager? = null
+    private var floatingBubbleView: View? = null
+    private var bubbleWindowManager: WindowManager? = null
+    private var bubbleLayoutParams: WindowManager.LayoutParams? = null
+    private var bubbleSnappedRight = true
+    private var bubbleVerticalFraction = 0.35f
 
     private var serverSocket: ServerSocket? = null
     private var serverThread: Thread? = null
@@ -148,7 +162,9 @@ class ScreenShareService : Service() {
                 if (isRunning.get()) {
                     val forceLandscape = intent.getBooleanExtra(EXTRA_FORCE_LANDSCAPE, false)
                     val dimScreen = intent.getBooleanExtra(EXTRA_DIM_SCREEN, false)
+                    val showBubble = intent.getBooleanExtra(EXTRA_SHOW_FLOATING_BUBBLE, true)
                     applyOverlayOptions(forceLandscape, dimScreen)
+                    applyFloatingBubble(showBubble)
                 }
                 return START_NOT_STICKY
             }
@@ -164,6 +180,7 @@ class ScreenShareService : Service() {
                 val pin = intent.getStringExtra(EXTRA_PIN) ?: "0000"
                 val forceLandscape = intent.getBooleanExtra(EXTRA_FORCE_LANDSCAPE, false)
                 val dimScreen = intent.getBooleanExtra(EXTRA_DIM_SCREEN, false)
+                val showBubble = intent.getBooleanExtra(EXTRA_SHOW_FLOATING_BUBBLE, true)
                 val shortEdge = intent.getIntExtra(EXTRA_QUALITY_SHORT_EDGE, 720)
                 val bitrate = intent.getIntExtra(EXTRA_QUALITY_BITRATE, H264Encoder.DEFAULT_BITRATE)
 
@@ -173,7 +190,16 @@ class ScreenShareService : Service() {
                     return START_NOT_STICKY
                 }
 
-                startSharing(resultCode, resultData, pin, forceLandscape, dimScreen, shortEdge, bitrate)
+                startSharing(
+                    resultCode,
+                    resultData,
+                    pin,
+                    forceLandscape,
+                    dimScreen,
+                    showBubble,
+                    shortEdge,
+                    bitrate
+                )
             }
         }
         return START_NOT_STICKY
@@ -185,6 +211,7 @@ class ScreenShareService : Service() {
         pin: String,
         forceLandscape: Boolean,
         dimScreen: Boolean,
+        showBubble: Boolean,
         shortEdge: Int,
         bitrate: Int
     ) {
@@ -212,6 +239,7 @@ class ScreenShareService : Service() {
 
         acquireWakeAndWifiLocks()
         applyOverlayOptions(forceLandscape, dimScreen)
+        applyFloatingBubble(showBubble)
 
         val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = try {
@@ -220,6 +248,7 @@ class ScreenShareService : Service() {
             Log.e(TAG, "getMediaProjection failed", e)
             releaseWakeAndWifiLocks()
             applyOverlayOptions(false, false)
+            applyFloatingBubble(false)
             _state.value = HostSessionState(
                 isRunning = false,
                 errorMessage = "Screen capture permission failed: ${e.message}"
@@ -231,6 +260,7 @@ class ScreenShareService : Service() {
         if (projection == null) {
             releaseWakeAndWifiLocks()
             applyOverlayOptions(false, false)
+            applyFloatingBubble(false)
             _state.value = HostSessionState(
                 isRunning = false,
                 errorMessage = "MediaProjection returned null"
@@ -254,6 +284,7 @@ class ScreenShareService : Service() {
             Log.e(TAG, "Failed starting H264Encoder", t)
             releaseWakeAndWifiLocks()
             applyOverlayOptions(false, false)
+            applyFloatingBubble(false)
             try {
                 projection.unregisterCallback(projectionCallback)
                 projection.stop()
@@ -371,8 +402,9 @@ class ScreenShareService : Service() {
         currentDisplayWidth = newRawW
         currentDisplayHeight = newRawH
         currentDisplayDpi = newDpi
+        mainHandler.post { reclampFloatingBubble() }
 
-        val (encW, encH) = H264Encoder.calculateScaledSize(newRawW, newRawH)
+        val (encW, encH) = H264Encoder.calculateScaledSize(newRawW, newRawH, configuredShortEdge)
         synchronized(encoderLock) {
             val currentEnc = encoder
             if (currentEnc != null && currentEnc.width == encW && currentEnc.height == encH) {
@@ -522,6 +554,7 @@ class ScreenShareService : Service() {
             }, "LanMirror-HostSend").apply { start() }
         }
         _state.value = _state.value.copy(connectedViewerIp = remoteIp)
+        updateBubbleStatusDot(isStreaming = true)
     }
 
     private fun runSenderLoop(socket: Socket, writer: Protocol.PacketWriter) {
@@ -559,6 +592,7 @@ class ScreenShareService : Service() {
         }
         if (cleared && isRunning.get()) {
             _state.value = _state.value.copy(connectedViewerIp = null)
+            updateBubbleStatusDot(isStreaming = false)
         }
     }
 
@@ -664,6 +698,237 @@ class ScreenShareService : Service() {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility", "InflateParams")
+    private fun applyFloatingBubble(show: Boolean) {
+        mainHandler.post {
+            if (!show || !Settings.canDrawOverlays(this)) {
+                removeFloatingBubbleOnMain()
+                return@post
+            }
+
+            if (floatingBubbleView != null) {
+                updateBubbleStatusDot(_state.value.connectedViewerIp != null)
+                return@post
+            }
+
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val overlayContext: Context = if (display != null) {
+                createDisplayContext(display)
+            } else {
+                this
+            }
+            val wm = overlayContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                ?: return@post
+
+            val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+
+            val density = overlayContext.resources.displayMetrics.density
+            val bubbleSizePx = (54f * density).roundToInt()
+            val edgePadPx = (6f * density).roundToInt()
+            val (screenW, screenH, _) = readDisplayMetrics()
+
+            val initialX = if (bubbleSnappedRight) {
+                (screenW - bubbleSizePx - edgePadPx).coerceAtLeast(edgePadPx)
+            } else {
+                edgePadPx
+            }
+            val initialY = (screenH * bubbleVerticalFraction).roundToInt()
+                .coerceIn((28f * density).roundToInt(), (screenH - bubbleSizePx - (28f * density).roundToInt()).coerceAtLeast((28f * density).roundToInt()))
+
+            val params = WindowManager.LayoutParams(
+                bubbleSizePx,
+                bubbleSizePx,
+                overlayType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = initialX
+                y = initialY
+            }
+
+            val bubbleView = try {
+                LayoutInflater.from(overlayContext).inflate(R.layout.view_floating_bubble, null)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed inflating floating bubble", t)
+                return@post
+            }
+
+            val touchSlop = ViewConfiguration.get(overlayContext).scaledTouchSlop
+            var downRawX = 0f
+            var downRawY = 0f
+            var startX = 0
+            var startY = 0
+            var isDragging = false
+
+            bubbleView.setOnTouchListener { v, event ->
+                val curParams = bubbleLayoutParams ?: return@setOnTouchListener false
+                val curWm = bubbleWindowManager ?: return@setOnTouchListener false
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        startX = curParams.x
+                        startY = curParams.y
+                        isDragging = false
+                        v.animate().scaleX(0.92f).scaleY(0.92f).alpha(0.85f).setDuration(80).start()
+                        true
+                    }
+
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = event.rawX - downRawX
+                        val dy = event.rawY - downRawY
+                        if (!isDragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                            isDragging = true
+                        }
+                        if (isDragging) {
+                            val (sw, sh, _) = readDisplayMetrics()
+                            val d = overlayContext.resources.displayMetrics.density
+                            val pad = (6f * d).roundToInt()
+                            val vPad = (24f * d).roundToInt()
+                            val bw = v.width.takeIf { it > 0 } ?: bubbleSizePx
+                            val bh = v.height.takeIf { it > 0 } ?: bubbleSizePx
+                            curParams.x = (startX + dx).roundToInt()
+                                .coerceIn(pad, (sw - bw - pad).coerceAtLeast(pad))
+                            curParams.y = (startY + dy).roundToInt()
+                                .coerceIn(vPad, (sh - bh - vPad).coerceAtLeast(vPad))
+                            try {
+                                curWm.updateViewLayout(v, curParams)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        true
+                    }
+
+                    MotionEvent.ACTION_UP -> {
+                        v.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(80).start()
+                        if (!isDragging) {
+                            v.performClick()
+                            openHostActivity()
+                        } else {
+                            val (sw, sh, _) = readDisplayMetrics()
+                            val d = overlayContext.resources.displayMetrics.density
+                            val pad = (6f * d).roundToInt()
+                            val bw = v.width.takeIf { it > 0 } ?: bubbleSizePx
+                            bubbleSnappedRight = curParams.x + bw / 2 >= sw / 2
+                            curParams.x = if (bubbleSnappedRight) {
+                                (sw - bw - pad).coerceAtLeast(pad)
+                            } else {
+                                pad
+                            }
+                            bubbleVerticalFraction = (curParams.y.toFloat() / sh.coerceAtLeast(1))
+                                .coerceIn(0.05f, 0.85f)
+                            try {
+                                curWm.updateViewLayout(v, curParams)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        isDragging = false
+                        true
+                    }
+
+                    MotionEvent.ACTION_CANCEL -> {
+                        v.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(80).start()
+                        isDragging = false
+                        true
+                    }
+
+                    else -> false
+                }
+            }
+
+            try {
+                wm.addView(bubbleView, params)
+                floatingBubbleView = bubbleView
+                bubbleWindowManager = wm
+                bubbleLayoutParams = params
+                updateBubbleStatusDot(_state.value.connectedViewerIp != null)
+                Log.i(TAG, "Displayed Host floating bubble")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed adding floating bubble", t)
+            }
+        }
+    }
+
+    private fun reclampFloatingBubble() {
+        val view = floatingBubbleView ?: return
+        val wm = bubbleWindowManager ?: return
+        val params = bubbleLayoutParams ?: return
+        val density = view.resources.displayMetrics.density
+        val bw = view.width.takeIf { it > 0 } ?: (54f * density).roundToInt()
+        val bh = view.height.takeIf { it > 0 } ?: (54f * density).roundToInt()
+        val pad = (6f * density).roundToInt()
+        val vPad = (24f * density).roundToInt()
+        val (sw, sh, _) = readDisplayMetrics()
+
+        params.x = if (bubbleSnappedRight) {
+            (sw - bw - pad).coerceAtLeast(pad)
+        } else {
+            pad
+        }
+        params.y = (sh * bubbleVerticalFraction).roundToInt()
+            .coerceIn(vPad, (sh - bh - vPad).coerceAtLeast(vPad))
+        try {
+            wm.updateViewLayout(view, params)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun updateBubbleStatusDot(isStreaming: Boolean) {
+        mainHandler.post {
+            val dot = floatingBubbleView?.findViewById<View>(R.id.bubbleStatusDot) ?: return@post
+            val bg = dot.background?.mutate() as? GradientDrawable ?: return@post
+            val colorRes = if (isStreaming) R.color.accent_host else R.color.accent_warning
+            bg.setColor(ContextCompat.getColor(this, colorRes))
+        }
+    }
+
+    private fun removeFloatingBubbleOnMain() {
+        val existing = floatingBubbleView
+        val existingWm = bubbleWindowManager
+            ?: (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+        if (existing != null && existingWm != null) {
+            try {
+                existingWm.removeViewImmediate(existing)
+            } catch (_: Throwable) {
+            }
+        }
+        floatingBubbleView = null
+        bubbleWindowManager = null
+        bubbleLayoutParams = null
+    }
+
+    private fun openHostActivity() {
+        val launchIntent = Intent(this, HostActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        try {
+            startActivity(launchIntent)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Direct startActivity failed, trying PendingIntent", t)
+            try {
+                val pi = PendingIntent.getActivity(
+                    this,
+                    2,
+                    launchIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                pi.send()
+            } catch (t2: Throwable) {
+                Log.w(TAG, "PendingIntent launch failed", t2)
+            }
+        }
+    }
+
     private fun acquireWakeAndWifiLocks() {
         try {
             if (wakeLock == null) {
@@ -744,11 +1009,13 @@ class ScreenShareService : Service() {
     private fun stopSharingInternal() {
         if (!isRunning.get() && mediaProjection == null && serverSocket == null) {
             applyOverlayOptions(false, false)
+            applyFloatingBubble(false)
             releaseWakeAndWifiLocks()
             return
         }
         isRunning.set(false)
         applyOverlayOptions(false, false)
+        applyFloatingBubble(false)
 
         try {
             val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager

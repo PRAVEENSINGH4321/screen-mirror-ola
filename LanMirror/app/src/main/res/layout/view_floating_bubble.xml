@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="54dp"
+    android:layout_height="54dp"
+    android:contentDescription="@string/app_name">
+
+    <FrameLayout
+        android:id="@+id/bubbleCircle"
+        android:layout_width="50dp"
+        android:layout_height="50dp"
+        android:layout_gravity="center"
+        android:background="@drawable/bg_floating_bubble"
+        android:padding="4dp">
+
+        <ImageView
+            android:id="@+id/ivBubbleIcon"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:contentDescription="@string/app_name"
+            android:scaleType="centerCrop"
+            android:src="@mipmap/ic_launcher_round" />
+    </FrameLayout>
+
+    <View
+        android:id="@+id/bubbleStatusDot"
+        android:layout_width="13dp"
+        android:layout_height="13dp"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="2dp"
+        android:layout_marginBottom="2dp"
+        android:background="@drawable/bg_bubble_status_dot" />
+</FrameLayout>

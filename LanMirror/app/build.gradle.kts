@@ -11,8 +11,8 @@ android {
         applicationId = "com.local.lanmirror"
         minSdk = 24
         targetSdk = 35
-        versionCode = 9
-        versionName = "2.7.0"
+        versionCode = 10
+        versionName = "2.8.0"
     }
 
     buildTypes {

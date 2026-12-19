@@ -28,7 +28,8 @@
     <string name="host_orientation_title">Display &amp; Orientation Manager</string>
     <string name="host_orientation_landscape">Force Landscape Screen (Best for Scooter Dashboard)</string>
     <string name="host_dim_screen">Pocket Screen Dimmer (Save Phone Battery &amp; Heat)</string>
-    <string name="host_btn_overlay_permission">Allow Display Over Apps (Required for Landscape/Dimmer)</string>
+    <string name="host_floating_bubble">Floating Bubble Icon (Tap circle to reopen app)</string>
+    <string name="host_btn_overlay_permission">Allow Display Over Apps (For Bubble / Landscape / Dimmer)</string>
     <string name="host_touch_enabled">Remote Touch: Enabled &amp; Active</string>
     <string name="host_touch_malfunctioning">Remote Touch: Stopped by OS — Toggle Off &amp; On in Settings</string>
     <string name="host_touch_disabled">Remote Touch: Disabled (View-Only)</string>
