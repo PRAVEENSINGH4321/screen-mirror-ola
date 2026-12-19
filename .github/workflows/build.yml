@@ -61,4 +61,4 @@ jobs:
           gh release upload "$TAG" "$APK_PATH" "LanMirror-${TAG}.apk" --clobber || \
           gh release create "$TAG" "$APK_PATH" "LanMirror-${TAG}.apk" \
             --title "LanMirror ${TAG}" \
-            --notes "LanMirror ${TAG} (Notif/Apps buttons, Auto-Connect, Quality Presets, Pocket Dimmer, R8 Release APK)"
+            --notes "LanMirror ${TAG} (Show Touches, Volume-button Ride Accept/Skip, Floating Bubble, Notif/Apps, Auto-Connect, Pocket Dimmer, R8 Release APK)"
