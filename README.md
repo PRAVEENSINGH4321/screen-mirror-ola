@@ -19,6 +19,8 @@ A lightweight (~1.2 MB), 100% offline Android screen-mirroring & remote-touch ap
   - **Viewer floating toolbar (`☰`, auto-hides after 4s)** with **Zoom (`1.0x–4.0x`)**, **Pinch-to-Zoom & Pan**, **Fill Width**, **`Notif`** (pull down Notification Shade), **`Apps`** (open App Drawer), **Back**, **Home**, and **Recents**.
   - **Volume-Button Ride Controls (Rapido / Multi-Order Popups):** Optional Viewer setting maps **Volume Up → Accept** and **Volume Down → Skip / Cancel (`−`)**, always targeting the **topmost (first) ride card** appearing on screen first (with a brief `Accept sent ▲` / `Skip / Reject sent ▼` confirmation pill on the dashboard).
   - **Show Touches While Mirroring:** Instant green touch dots, ripple rings, and fading drag trails on the Viewer dashboard (switches to blue during Pan / pinch-zoom; toggleable, ON by default). Optional **Remote Touch Pointer** on the Host phone screen (OFF by default to avoid double dots; requires *Display over other apps*). *(To show physical finger taps on the Host phone itself, use Android Developer Options → Show taps.)*
+  - **Phone Sound Sharing (Android 10+):** Streams internal phone audio (Google Maps voice, media, navigation) over the same Wi-Fi connection (`AudioPlaybackCapture`, 24 kHz PCM) to the scooter dashboard.
+  - **Ride Alert Chime:** Plays a crisp alert beep on the Ola S1 whenever a new `Accept` order popup appears on the phone.
 - **Host Rider Controls:**
   - **Fixed or Random 4-Digit PIN** authentication.
   - **Quality Presets:** Smooth (`540p · 1.5 Mbps`), Balanced (`720p · 3 Mbps`), Crisp (`720p · 5 Mbps`).
@@ -114,6 +116,8 @@ Frame layout: `[1-byte packetType][4-byte big-endian payloadLength][payloadBytes
 | `0x04` | Touch Event | `action (1B: 0=DOWN, 1=MOVE, 2=UP)` + `normX (4B float)` + `normY (4B float)` |
 | `0x05` | Global Action | `action (1B: 1=BACK, 2=HOME, 3=RECENTS, 4=NOTIF, 5=APP_DRAWER, 6=RIDE_ACCEPT, 7=RIDE_REJECT)` |
 | `0x06` | Heartbeat | Empty keepalive (`0B`) |
+| `0x07` | Audio Frame | 24 kHz 16-bit mono PCM audio chunk |
+| `0x08` | Ride Alert | Empty (`0B`) — triggers alert beep on Viewer |
 
 ---
 
