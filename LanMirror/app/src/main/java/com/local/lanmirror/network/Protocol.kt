@@ -25,6 +25,10 @@ object Protocol {
     const val TYPE_TOUCH_EVENT: Byte = 0x04
     const val TYPE_GLOBAL_ACTION: Byte = 0x05
     const val TYPE_PING: Byte = 0x06
+    const val TYPE_AUDIO_FRAME: Byte = 0x07
+    const val TYPE_RIDE_ALERT: Byte = 0x08
+
+    const val AUDIO_SAMPLE_RATE = 24_000
 
     const val TOUCH_DOWN: Byte = 0
     const val TOUCH_MOVE: Byte = 1

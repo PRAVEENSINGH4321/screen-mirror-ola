@@ -40,6 +40,7 @@ class HostActivity : AppCompatActivity() {
         private const val KEY_DIM_SCREEN = "host_dim_screen"
         private const val KEY_SHOW_FLOATING_BUBBLE = "host_show_floating_bubble"
         private const val KEY_SHOW_REMOTE_TOUCHES = "host_show_remote_touches"
+        private const val KEY_SHARE_AUDIO = "host_share_audio"
         private const val KEY_QUALITY_PRESET = "host_quality_preset"
         private const val QUALITY_SMOOTH = 0
         private const val QUALITY_BALANCED = 1
@@ -55,9 +56,16 @@ class HostActivity : AppCompatActivity() {
     private var dimScreen = false
     private var showFloatingBubble = true
     private var showRemoteTouches = false
+    private var shareAudio = true
     private var qualityPreset = QUALITY_BALANCED
 
     private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        requestAudioPermissionThenCapture()
+    }
+
+    private val audioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
         launchScreenCapturePrompt()
@@ -77,6 +85,7 @@ class HostActivity : AppCompatActivity() {
                 putExtra(ScreenShareService.EXTRA_DIM_SCREEN, dimScreen)
                 putExtra(ScreenShareService.EXTRA_SHOW_FLOATING_BUBBLE, showFloatingBubble)
                 putExtra(ScreenShareService.EXTRA_SHOW_REMOTE_TOUCHES, showRemoteTouches)
+                putExtra(ScreenShareService.EXTRA_SHARE_AUDIO, shareAudio)
                 putExtra(ScreenShareService.EXTRA_QUALITY_SHORT_EDGE, shortEdge)
                 putExtra(ScreenShareService.EXTRA_QUALITY_BITRATE, bitrate)
             }
@@ -108,7 +117,7 @@ class HostActivity : AppCompatActivity() {
             ) {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             } else {
-                launchScreenCapturePrompt()
+                requestAudioPermissionThenCapture()
             }
         }
 
@@ -165,6 +174,7 @@ class HostActivity : AppCompatActivity() {
         dimScreen = prefs.getBoolean(KEY_DIM_SCREEN, false)
         showFloatingBubble = prefs.getBoolean(KEY_SHOW_FLOATING_BUBBLE, true)
         showRemoteTouches = prefs.getBoolean(KEY_SHOW_REMOTE_TOUCHES, false)
+        shareAudio = prefs.getBoolean(KEY_SHARE_AUDIO, true)
         qualityPreset = prefs.getInt(KEY_QUALITY_PRESET, QUALITY_BALANCED)
             .coerceIn(QUALITY_SMOOTH, QUALITY_CRISP)
     }
@@ -201,6 +211,20 @@ class HostActivity : AppCompatActivity() {
         binding.cbDimScreen.isChecked = dimScreen
         binding.cbFloatingBubble.isChecked = showFloatingBubble
         binding.cbShowRemoteTouches.isChecked = showRemoteTouches
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            binding.cbShareAudio.visibility = View.VISIBLE
+            binding.cbShareAudio.isChecked = shareAudio
+            binding.cbShareAudio.setOnCheckedChangeListener { _, isChecked ->
+                shareAudio = isChecked
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_SHARE_AUDIO, shareAudio)
+                    .apply()
+            }
+        } else {
+            shareAudio = false
+            binding.cbShareAudio.visibility = View.GONE
+        }
         refreshOverlayPermissionButton()
 
         binding.cbForceLandscape.setOnCheckedChangeListener { _, isChecked ->
@@ -368,6 +392,18 @@ class HostActivity : AppCompatActivity() {
             return fixedPin
         }
         return generatePin()
+    }
+
+    private fun requestAudioPermissionThenCapture() {
+        if (shareAudio &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        } else {
+            launchScreenCapturePrompt()
+        }
     }
 
     private fun launchScreenCapturePrompt() {

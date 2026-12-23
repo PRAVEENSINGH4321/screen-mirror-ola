@@ -1,5 +1,6 @@
 package com.local.lanmirror.host
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Notification
@@ -7,9 +8,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.Outline
@@ -17,6 +21,10 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
@@ -25,6 +33,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
@@ -40,6 +49,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.local.lanmirror.R
 import com.local.lanmirror.input.InputBridgeProvider
+import com.local.lanmirror.input.RemoteControlAccessibilityService
 import com.local.lanmirror.network.LanDiscovery
 import com.local.lanmirror.network.Protocol
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,6 +64,7 @@ import java.net.Socket
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -75,7 +86,8 @@ class ScreenShareService : Service() {
         private const val TAG = "ScreenShareService"
         private const val CHANNEL_ID = "lanmirror_share_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val MAX_QUEUED_PACKETS = 45
+        private const val MAX_QUEUED_PACKETS = 60
+        private const val MAX_QUEUED_AUDIO = 24
         private const val HEARTBEAT_INTERVAL_MS = 3_000L
 
         const val ACTION_START = "com.local.lanmirror.action.START_SHARE"
@@ -88,6 +100,7 @@ class ScreenShareService : Service() {
         const val EXTRA_DIM_SCREEN = "extra_dim_screen"
         const val EXTRA_SHOW_FLOATING_BUBBLE = "extra_show_floating_bubble"
         const val EXTRA_SHOW_REMOTE_TOUCHES = "extra_show_remote_touches"
+        const val EXTRA_SHARE_AUDIO = "extra_share_audio"
         const val EXTRA_QUALITY_SHORT_EDGE = "extra_quality_short_edge"
         const val EXTRA_QUALITY_BITRATE = "extra_quality_bitrate"
 
@@ -134,6 +147,8 @@ class ScreenShareService : Service() {
     private var activeClientWriter: Protocol.PacketWriter? = null
     private var clientSendThread: Thread? = null
     private val sendQueue = LinkedBlockingQueue<Pair<Byte, ByteArray>>(MAX_QUEUED_PACKETS)
+    private val audioQueue = LinkedBlockingQueue<ByteArray>(MAX_QUEUED_AUDIO)
+    private val pendingRideAlert = AtomicBoolean(false)
 
     private var sessionPin: String = "0000"
     private var currentDisplayWidth = 0
@@ -142,6 +157,21 @@ class ScreenShareService : Service() {
     private var configuredShortEdge = 720
     private var configuredBitrate = H264Encoder.DEFAULT_BITRATE
     private var encoderRecoveryCount = 0
+
+    @Volatile
+    private var audioRecord: AudioRecord? = null
+    private var audioCaptureThread: Thread? = null
+    private var rideAlertReceiverRegistered = false
+
+    private val rideAlertReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == RemoteControlAccessibilityService.ACTION_RIDE_ALERT &&
+                isRunning.get() && activeClientWriter != null
+            ) {
+                pendingRideAlert.set(true)
+            }
+        }
+    }
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -195,6 +225,7 @@ class ScreenShareService : Service() {
                 val dimScreen = intent.getBooleanExtra(EXTRA_DIM_SCREEN, false)
                 val showBubble = intent.getBooleanExtra(EXTRA_SHOW_FLOATING_BUBBLE, true)
                 val showRemoteTouches = intent.getBooleanExtra(EXTRA_SHOW_REMOTE_TOUCHES, false)
+                val shareAudio = intent.getBooleanExtra(EXTRA_SHARE_AUDIO, false)
                 val shortEdge = intent.getIntExtra(EXTRA_QUALITY_SHORT_EDGE, 720)
                 val bitrate = intent.getIntExtra(EXTRA_QUALITY_BITRATE, H264Encoder.DEFAULT_BITRATE)
 
@@ -212,6 +243,7 @@ class ScreenShareService : Service() {
                     dimScreen,
                     showBubble,
                     showRemoteTouches,
+                    shareAudio,
                     shortEdge,
                     bitrate
                 )
@@ -228,6 +260,7 @@ class ScreenShareService : Service() {
         dimScreen: Boolean,
         showBubble: Boolean,
         showRemoteTouches: Boolean,
+        shareAudio: Boolean,
         shortEdge: Int,
         bitrate: Int
     ) {
@@ -351,6 +384,10 @@ class ScreenShareService : Service() {
             registerHost("LanMirror-${Build.MODEL}", Protocol.DEFAULT_PORT)
         }
 
+        registerRideAlertReceiver()
+        if (shareAudio) {
+            startAudioCapture(projection)
+        }
         startTcpServer()
     }
 
@@ -564,6 +601,8 @@ class ScreenShareService : Service() {
             activeClientSocket = socket
             activeClientWriter = writer
             sendQueue.clear()
+            audioQueue.clear()
+            pendingRideAlert.set(false)
             if (initialConfigPayload != null) {
                 sendQueue.offer(Protocol.TYPE_VIDEO_CONFIG to initialConfigPayload)
             }
@@ -583,13 +622,37 @@ class ScreenShareService : Service() {
     }
 
     private fun runSenderLoop(socket: Socket, writer: Protocol.PacketWriter) {
+        var lastSendMs = SystemClock.uptimeMillis()
         try {
             while (isRunning.get() && activeClientSocket === socket && !socket.isClosed) {
-                val item = sendQueue.poll(HEARTBEAT_INTERVAL_MS, TimeUnit.MILLISECONDS)
-                if (item == null) {
+                if (pendingRideAlert.getAndSet(false)) {
+                    writer.writePacket(Protocol.TYPE_RIDE_ALERT, ByteArray(0))
+                    lastSendMs = SystemClock.uptimeMillis()
+                    continue
+                }
+
+                val videoItem = sendQueue.poll()
+                if (videoItem != null) {
+                    writer.writePacket(videoItem.first, videoItem.second)
+                    lastSendMs = SystemClock.uptimeMillis()
+                    continue
+                }
+
+                val audioItem = audioQueue.poll()
+                if (audioItem != null) {
+                    writer.writePacket(Protocol.TYPE_AUDIO_FRAME, audioItem)
+                    lastSendMs = SystemClock.uptimeMillis()
+                    continue
+                }
+
+                val waitMs = if (audioRecord != null) 25L else HEARTBEAT_INTERVAL_MS
+                val nextVideo = sendQueue.poll(waitMs, TimeUnit.MILLISECONDS)
+                if (nextVideo != null) {
+                    writer.writePacket(nextVideo.first, nextVideo.second)
+                    lastSendMs = SystemClock.uptimeMillis()
+                } else if (SystemClock.uptimeMillis() - lastSendMs >= HEARTBEAT_INTERVAL_MS) {
                     writer.writePacket(Protocol.TYPE_PING, ByteArray(0))
-                } else {
-                    writer.writePacket(item.first, item.second)
+                    lastSendMs = SystemClock.uptimeMillis()
                 }
             }
         } catch (_: InterruptedException) {
@@ -610,6 +673,8 @@ class ScreenShareService : Service() {
                 activeClientSocket = null
                 activeClientWriter = null
                 sendQueue.clear()
+                audioQueue.clear()
+                pendingRideAlert.set(false)
                 clientSendThread?.interrupt()
                 clientSendThread = null
                 cleared = true
@@ -1196,6 +1261,8 @@ class ScreenShareService : Service() {
 
         lanDiscovery?.unregisterHost()
         lanDiscovery = null
+        unregisterRideAlertReceiver()
+        stopAudioCapture()
 
         synchronized(clientLock) {
             try {
@@ -1205,6 +1272,8 @@ class ScreenShareService : Service() {
             activeClientSocket = null
             activeClientWriter = null
             sendQueue.clear()
+            audioQueue.clear()
+            pendingRideAlert.set(false)
             clientSendThread?.interrupt()
             clientSendThread = null
         }
@@ -1241,6 +1310,147 @@ class ScreenShareService : Service() {
         releaseWakeAndWifiLocks()
 
         _state.value = HostSessionState(isRunning = false)
+    }
+
+    private fun registerRideAlertReceiver() {
+        if (rideAlertReceiverRegistered) return
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                rideAlertReceiver,
+                IntentFilter(RemoteControlAccessibilityService.ACTION_RIDE_ALERT),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            rideAlertReceiverRegistered = true
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterRideAlertReceiver() {
+        if (!rideAlertReceiverRegistered) return
+        rideAlertReceiverRegistered = false
+        try {
+            unregisterReceiver(rideAlertReceiver)
+        } catch (_: Throwable) {
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startAudioCapture(projection: MediaProjection) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.w(TAG, "RECORD_AUDIO not granted, skipping audio capture")
+            return
+        }
+
+        try {
+            val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .addMatchingUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                .build()
+
+            val minBuf = AudioRecord.getMinBufferSize(
+                Protocol.AUDIO_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            val bufferSize = (minBuf * 2).coerceAtLeast(3840)
+            val audioFormat = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(Protocol.AUDIO_SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+
+            val record = AudioRecord.Builder()
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(bufferSize)
+                .setAudioPlaybackCaptureConfig(config)
+                .build()
+
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                record.release()
+                Log.w(TAG, "AudioRecord failed to initialize")
+                return
+            }
+
+            audioRecord = record
+            record.startRecording()
+
+            audioCaptureThread = Thread({
+                val chunk = ByteArray(1920) // 40ms @ 24kHz 16-bit mono
+                var silentChunks = 0
+                while (isRunning.get() && audioRecord === record) {
+                    val read = try {
+                        record.read(chunk, 0, chunk.size)
+                    } catch (_: Throwable) {
+                        -1
+                    }
+                    if (read > 0) {
+                        if (activeClientWriter == null) continue
+                        val isSilent = isPcmSilent(chunk, read)
+                        if (isSilent) {
+                            silentChunks++
+                            if (silentChunks > 5) continue
+                        } else {
+                            silentChunks = 0
+                        }
+                        val payload = if (read == chunk.size) chunk.copyOf() else chunk.copyOf(read)
+                        if (!audioQueue.offer(payload)) {
+                            audioQueue.poll()
+                            audioQueue.offer(payload)
+                        }
+                    } else if (read == 0) {
+                        try {
+                            Thread.sleep(5)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }, "LanMirror-AudioCap").apply { start() }
+
+            Log.i(TAG, "Started AudioPlaybackCapture at ${Protocol.AUDIO_SAMPLE_RATE} Hz")
+        } catch (t: Throwable) {
+            Log.w(TAG, "AudioPlaybackCapture failed to start", t)
+            stopAudioCapture()
+        }
+    }
+
+    private fun isPcmSilent(bytes: ByteArray, length: Int): Boolean {
+        val sampleBytes = length and 1.inv()
+        var i = 0
+        while (i < sampleBytes) {
+            val lo = bytes[i].toInt() and 0xFF
+            val hi = bytes[i + 1].toInt()
+            val sample = (hi shl 8) or lo
+            if (abs(sample) >= 12) return false
+            i += 2
+        }
+        return true
+    }
+
+    private fun stopAudioCapture() {
+        val record = audioRecord
+        audioRecord = null
+        try {
+            record?.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            audioCaptureThread?.join(250)
+        } catch (_: InterruptedException) {
+        }
+        audioCaptureThread = null
+        try {
+            record?.release()
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onDestroy() {

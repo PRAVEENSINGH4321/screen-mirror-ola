@@ -41,6 +41,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         private const val STROKE_STEP_MS = 16L
         private const val TOUCH_SLOP_PX = 18f
         private const val GESTURE_TIMEOUT_MS = 1_500L
+        const val ACTION_RIDE_ALERT = "com.local.lanmirror.action.RIDE_ALERT"
+        private const val RIDE_SCAN_INTERVAL_MS = 1_200L
+        private const val RIDE_ALERT_COOLDOWN_MS = 4_000L
 
         @Volatile
         var instance: RemoteControlAccessibilityService? = null
@@ -85,6 +88,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     private var downX = 0f
     private var downY = 0f
     private var downTimeMs = 0L
+    private var lastRideScanMs = 0L
+    private var lastRideAlertSentMs = 0L
+    private var ridePopupWasVisible = false
 
     // API 26+ continuous stroke state
     private var activeStroke: GestureDescription.StrokeDescription? = null
@@ -158,7 +164,33 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         resetGestureState()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        val pkg = event.packageName?.toString().orEmpty()
+        if (pkg == packageName || pkg == "com.android.systemui") return
+
+        val type = event.eventType
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) {
+            return
+        }
+
+        val now = SystemClock.uptimeMillis()
+        if (now - lastRideScanMs < RIDE_SCAN_INTERVAL_MS) return
+        lastRideScanMs = now
+
+        try {
+            ensureScreenDimensions()
+            val hasAccept = findTopmostAcceptCandidate() != null
+            if (hasAccept && !ridePopupWasVisible && now - lastRideAlertSentMs >= RIDE_ALERT_COOLDOWN_MS) {
+                lastRideAlertSentMs = now
+                sendBroadcast(Intent(ACTION_RIDE_ALERT).setPackage(packageName))
+            }
+            ridePopupWasVisible = hasAccept
+        } catch (_: Throwable) {
+        }
+    }
 
     override fun onInterrupt() {
         resetGestureState()

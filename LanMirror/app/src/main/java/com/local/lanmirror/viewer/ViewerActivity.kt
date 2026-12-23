@@ -6,7 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.SurfaceTexture
+import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.ToneGenerator
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -56,6 +60,8 @@ class ViewerActivity : AppCompatActivity() {
         private const val KEY_AUTO_CONNECT = "viewer_auto_connect"
         private const val KEY_VOLUME_RIDE_CONTROL = "viewer_volume_ride_control"
         private const val KEY_SHOW_TOUCHES = "viewer_show_touches"
+        private const val KEY_PLAY_AUDIO = "viewer_play_audio"
+        private const val KEY_RIDE_ALERT_CHIME = "viewer_ride_alert_chime"
         private const val KEY_SAVED_HOST_IPS = "viewer_saved_host_ips"
         private const val MAX_SAVED_HOSTS = 5
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
@@ -64,6 +70,7 @@ class ViewerActivity : AppCompatActivity() {
         private const val EXTRA_PREV_VOLUME_STREAM_VALUE = "android.media.EXTRA_PREV_VOLUME_STREAM_VALUE"
         private const val RIDE_KEY_DEBOUNCE_MS = 450L
         private const val KEY_EVENT_RECEIVER_SUPPRESS_MS = 600L
+        private const val SELF_VOLUME_ADJUST_SUPPRESS_MS = 500L
         private const val RIDE_FEEDBACK_HIDE_MS = 1_300L
         private const val MIN_ZOOM = 1.0f
         private const val MAX_ZOOM = 4.0f
@@ -109,9 +116,15 @@ class ViewerActivity : AppCompatActivity() {
     private var autoConnectAttemptedThisLaunch = false
     private var volumeRideControlEnabled = true
     private var showTouchesEnabled = true
+    private var playAudioEnabled = true
+    private var rideAlertChimeEnabled = true
+    private val audioLock = Any()
+    private var audioTrack: AudioTrack? = null
+    private var toneGenerator: ToneGenerator? = null
     private var volumeReceiverRegistered = false
     private var lastRideKeyMs = 0L
     private var lastKeyEventHandledMs = 0L
+    private var lastSelfVolumeAdjustMs = 0L
     private val autoCollapseRunnable = Runnable {
         if (!isDestroyed && !isFinishing) {
             binding.toolbarActionsScroll.visibility = View.GONE
@@ -128,6 +141,7 @@ class ViewerActivity : AppCompatActivity() {
             if (!volumeRideControlEnabled || !isConnected.get()) return
             val now = SystemClock.uptimeMillis()
             if (now - lastKeyEventHandledMs <= KEY_EVENT_RECEIVER_SUPPRESS_MS) return
+            if (now - lastSelfVolumeAdjustMs <= SELF_VOLUME_ADJUST_SUPPRESS_MS) return
 
             val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
             if (streamType != AudioManager.STREAM_MUSIC &&
@@ -140,6 +154,7 @@ class ViewerActivity : AppCompatActivity() {
             val newVal = intent.getIntExtra(EXTRA_VOLUME_STREAM_VALUE, -1)
             if (prevVal < 0 || newVal < 0 || newVal == prevVal) return
             triggerRideVolumeAction(accept = newVal > prevVal)
+            nudgeVolumeAwayFromEdge(streamType, newVal)
         }
     }
 
@@ -178,6 +193,8 @@ class ViewerActivity : AppCompatActivity() {
         autoConnectEnabled = prefs.getBoolean(KEY_AUTO_CONNECT, false)
         volumeRideControlEnabled = prefs.getBoolean(KEY_VOLUME_RIDE_CONTROL, true)
         showTouchesEnabled = prefs.getBoolean(KEY_SHOW_TOUCHES, true)
+        playAudioEnabled = prefs.getBoolean(KEY_PLAY_AUDIO, true)
+        rideAlertChimeEnabled = prefs.getBoolean(KEY_RIDE_ALERT_CHIME, true)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -198,6 +215,7 @@ class ViewerActivity : AppCompatActivity() {
         refreshHotspotGateway()
         renderSavedHostChips()
         if (isConnected.get() || binding.streamContainer.visibility == View.VISIBLE) {
+            nudgeVolumeAwayFromEdge(AudioManager.STREAM_MUSIC)
             registerVolumeReceiver()
         }
         if (!isConnected.get() && !isConnecting.get()) {
@@ -292,6 +310,24 @@ class ViewerActivity : AppCompatActivity() {
         }
     }
 
+    private fun nudgeVolumeAwayFromEdge(streamType: Int, currentVal: Int? = null) {
+        if (!volumeRideControlEnabled) return
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        try {
+            val maxVol = am.getStreamMaxVolume(streamType)
+            if (maxVol < 2) return
+            val cur = currentVal ?: am.getStreamVolume(streamType)
+            val target = when {
+                cur >= maxVol -> maxVol - 1
+                cur <= 0 && streamType == AudioManager.STREAM_MUSIC -> 1
+                else -> return
+            }
+            lastSelfVolumeAdjustMs = SystemClock.uptimeMillis()
+            am.setStreamVolume(streamType, target, 0)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun setupPreConnectUi() {
         binding.btnBack.setOnClickListener { finish() }
 
@@ -321,6 +357,24 @@ class ViewerActivity : AppCompatActivity() {
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_SHOW_TOUCHES, showTouchesEnabled)
+                .apply()
+        }
+
+        binding.cbPlayAudio.isChecked = playAudioEnabled
+        binding.cbPlayAudio.setOnCheckedChangeListener { _, isChecked ->
+            playAudioEnabled = isChecked
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_PLAY_AUDIO, playAudioEnabled)
+                .apply()
+        }
+
+        binding.cbRideAlertChime.isChecked = rideAlertChimeEnabled
+        binding.cbRideAlertChime.setOnCheckedChangeListener { _, isChecked ->
+            rideAlertChimeEnabled = isChecked
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_RIDE_ALERT_CHIME, rideAlertChimeEnabled)
                 .apply()
         }
 
@@ -936,6 +990,18 @@ class ViewerActivity : AppCompatActivity() {
                             decoder.decodeFrame(packet.payload)
                         }
 
+                        Protocol.TYPE_AUDIO_FRAME -> {
+                            if (playAudioEnabled && packet.payload.isNotEmpty()) {
+                                playAudioFrame(packet.payload)
+                            }
+                        }
+
+                        Protocol.TYPE_RIDE_ALERT -> {
+                            if (rideAlertChimeEnabled) {
+                                playRideAlertChime()
+                            }
+                        }
+
                         Protocol.TYPE_PING -> Unit
                     }
                 }
@@ -1036,6 +1102,7 @@ class ViewerActivity : AppCompatActivity() {
             pendingConfig = null
         }
         decoder.stop()
+        releaseAudioTrackAndTone()
         releaseWifiLock()
 
         try {
@@ -1104,6 +1171,7 @@ class ViewerActivity : AppCompatActivity() {
         binding.tvRideActionFeedback.visibility = View.GONE
         binding.touchIndicatorView.clearTouches()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        nudgeVolumeAwayFromEdge(AudioManager.STREAM_MUSIC)
         registerVolumeReceiver()
 
         val controller = WindowCompat.getInsetsController(window, window.decorView)
@@ -1124,6 +1192,83 @@ class ViewerActivity : AppCompatActivity() {
 
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.show(WindowInsetsCompat.Type.systemBars())
+    }
+
+    private fun playAudioFrame(pcmBytes: ByteArray) {
+        synchronized(audioLock) {
+            try {
+                val track = audioTrack ?: createAudioTrack().also { audioTrack = it } ?: return
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    track.play()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    track.write(pcmBytes, 0, pcmBytes.size, AudioTrack.WRITE_NON_BLOCKING)
+                } else {
+                    track.write(pcmBytes, 0, pcmBytes.size)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun createAudioTrack(): AudioTrack? {
+        return try {
+            val minBuf = AudioTrack.getMinBufferSize(
+                Protocol.AUDIO_SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            val bufferSize = (minBuf * 2).coerceAtLeast(3840)
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(Protocol.AUDIO_SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build()
+            AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufferSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun playRideAlertChime() {
+        synchronized(audioLock) {
+            try {
+                val tg = toneGenerator ?: ToneGenerator(AudioManager.STREAM_MUSIC, 95).also {
+                    toneGenerator = it
+                }
+                tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 320)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun releaseAudioTrackAndTone() {
+        synchronized(audioLock) {
+            try {
+                audioTrack?.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                audioTrack?.release()
+            } catch (_: Throwable) {
+            }
+            audioTrack = null
+
+            try {
+                toneGenerator?.release()
+            } catch (_: Throwable) {
+            }
+            toneGenerator = null
+        }
     }
 
     private fun showStatus(message: String) {
